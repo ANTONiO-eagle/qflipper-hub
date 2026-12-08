@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Clarify rc.1 documentation: dynamic on-demand navigation, local digest checks versus hardware verification, separate physical Esc and Linux KEY_X, and temporary test-service activation. No binary functionality changes.
+
 ## [0.9.0] — hardware acceptance candidate
 
 - rc.1: explicit SPI framebuffer flush, current physical key mapping, panel autodetection and read-only preflight, offline panel test mode, package verification before install, ARM64 QEMU smoke test, and hardware acceptance document.

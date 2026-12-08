@@ -13,11 +13,11 @@ bash packaging/install_flipper_os.sh --check .
 ./qflipper-hub --panel-check
 ```
 
-The last command looks for driver `flipper_one_display`, a connected 256×144 mode and the physical input device `Flipper One Buttons`; it does not acquire DRM master, grab input or connect to a Zero. If access is denied, repeat only under the intended service user after installation. Capture the error text, not private device identifiers. On a different kernel revision, explicit `--drm-card` and `--input-device` can be used together. The target code mapping is the one in [`flipper-ui/src/key.rs`](https://github.com/flipperdevices/flipctl-slint/blob/f130714f473ed2c374ca03ef9218abce681dbc9e/crates/flipper-ui/src/key.rs): Back=14, Esc=44, View=45, Edit=47, Run=48. The physical Esc is not Linux KEY_ESC on that revision. The [KMS sink](https://github.com/flipperdevices/flipctl-slint/blob/f130714f473ed2c374ca03ef9218abce681dbc9e/crates/flipper-ui/src/kms.rs) documents the explicit SPI frame commit; the candidate uses XRGB8888 and DIRTYFB/same-mode commit fallback.
+The last command looks for driver `flipper_one_display`, a connected 256×144 mode and the physical input device `Flipper One Buttons`; it does not acquire DRM master, grab input or connect to a Zero. If access is denied, repeat only under the intended service user after installation. Capture the error text, not private device identifiers. On a different kernel revision, explicit `--drm-card` and `--input-device` can be used together. The target code mapping is the one in [`flipper-ui/src/key.rs`](https://github.com/flipperdevices/flipctl-slint/blob/f130714f473ed2c374ca03ef9218abce681dbc9e/crates/flipper-ui/src/key.rs): Back=14, Esc=44, View=45, Edit=47, Run=48. The physical Esc is not Linux KEY_ESC on that revision. Linux KEY_X is View, not the physical Escape button. The [KMS sink](https://github.com/flipperdevices/flipctl-slint/blob/f130714f473ed2c374ca03ef9218abce681dbc9e/crates/flipper-ui/src/kms.rs) documents the explicit SPI frame commit; the candidate uses XRGB8888 and DIRTYFB/same-mode commit fallback.
 
 ## 2. Install and test the panel without a Zero
 
-Only use a development board/test image. The installer checks the two hashes and native executable startup before installation; it does not enable/start a service, alter official FlipCTL files or kill another display owner.
+Only use a development board/test image. The installer checks the two hashes and native executable startup before installation; its final message mentions enabling the service, but do not enable it for this first temporary test. it does not enable/start a service, alter official FlipCTL files or kill another display owner.
 
 ```sh
 sudo bash packaging/install_flipper_os.sh .
