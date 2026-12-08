@@ -256,3 +256,80 @@ async fn actor(mut rx: mpsc::Receiver<Request>, events: broadcast::Sender<RpcStr
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{wire::pb_system, wrappers::system::SystemRpc};
+    use hub_transport::TransportKind;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    struct MemoryLink(DuplexStream);
+    #[async_trait]
+    impl Transport for MemoryLink {
+        fn kind(&self) -> TransportKind {
+            TransportKind::UsbCdc {
+                port: "in-memory-test".into(),
+            }
+        }
+        fn mtu(&self) -> usize {
+            4096
+        }
+        async fn send_bytes(&mut self, data: &[u8]) -> Result<(), TransportError> {
+            self.0.write_all(data).await?;
+            Ok(())
+        }
+        async fn recv_bytes(&mut self, buffer: &mut [u8]) -> Result<usize, TransportError> {
+            Ok(self.0.read(buffer).await?)
+        }
+        async fn close(&mut self) -> Result<(), TransportError> {
+            self.0.shutdown().await?;
+            Ok(())
+        }
+    }
+    #[tokio::test]
+    async fn diagnostic_ping_works_on_an_in_memory_link_and_after_detach() {
+        let client = FlipperRpcClient::new();
+        assert!(matches!(
+            SystemRpc::new(&client).ping(b"test").await,
+            Err(RpcError::NoTransport)
+        ));
+        let (a, b) = tokio::io::duplex(4096);
+        client
+            .set_transport(Some(Box::new(MemoryLink(a))))
+            .await
+            .unwrap();
+        let server = tokio::spawn(async move {
+            let mut link = MemoryLink(b);
+            let mut buffer = BytesMut::new();
+            let request = read(&mut link, &mut buffer).await.unwrap();
+            let Some(Content::SystemPingRequest(ping)) = request.content else {
+                panic!("expected diagnostic ping")
+            };
+            assert_eq!(ping.data, b"test");
+            let reply = Main {
+                command_id: request.command_id,
+                command_status: 0,
+                has_next: false,
+                content: Some(Content::SystemPingResponse(pb_system::PingResponse {
+                    data: ping.data,
+                })),
+            };
+            link.send_bytes(&reply.encode_length_delimited_to_vec())
+                .await
+                .unwrap();
+            let mut byte = [0u8; 1];
+            // Keep the other end open until the client explicitly detaches.
+            assert_eq!(link.recv_bytes(&mut byte).await.unwrap(), 0);
+        });
+        assert_eq!(
+            SystemRpc::new(&client).ping(b"test").await.unwrap(),
+            b"test"
+        );
+        client.set_transport(None).await.unwrap();
+        server.await.unwrap();
+        assert!(matches!(
+            SystemRpc::new(&client).ping(b"test").await,
+            Err(RpcError::NoTransport)
+        ));
+    }
+}
