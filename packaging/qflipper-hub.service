@@ -1,0 +1,26 @@
+[Unit]
+Description=Independent qFlipper Hub service
+After=systemd-udevd.service bluetooth.service
+
+[Service]
+Type=simple
+User=qflipper-hub
+Group=qflipper-hub
+RuntimeDirectory=qflipper-hub
+RuntimeDirectoryMode=0750
+StateDirectory=qflipper-hub
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=-/etc/qflipper-hub.conf
+ExecStart=/usr/local/bin/qflipper-hub --socket /run/qflipper-hub/control.sock --data-dir /var/lib/qflipper-hub --group-socket $HUB_ARGS
+Restart=on-failure
+RestartSec=4
+MemoryHigh=512M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,2 @@
+# DMA/DFU intentionally receive no added permissions. Allow only the CDC console.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", ATTRS{manufacturer}=="Flipper Devices Inc.", ATTRS{product}=="Flipper Control Virtual ComPort", MODE="0660", GROUP="dialout", ENV{ID_MM_DEVICE_IGNORE}="1", TAG+="uaccess"

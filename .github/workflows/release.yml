@@ -1,0 +1,56 @@
+name: Prepare release artifacts
+on:
+  push:
+    tags: ['v[0-9]*']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        target: [aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.94.0 --profile minimal
+      - run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config protobuf-compiler gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - run: rustup target add "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      - run: bash scripts/fetch_proto.sh
+      - run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          test "$GITHUB_REF_NAME" = "v$version"
+          cargo test --locked --workspace
+          cargo build --locked --release --target "$TARGET"
+          bash scripts/package.sh "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*/SHA256SUMS.txt
+          if-no-files-found: error
+  draft:
+    needs: package
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Create draft with both archives and their SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir assets
+          find dist -name '*.tar.gz' -exec cp {} assets/ \;
+          test "$(find assets -name '*.tar.gz' | wc -l)" = 2
+          (cd assets && sha256sum *.tar.gz > SHA256SUMS.txt)
+          awk '/^## \[0.9.0\]/{found=1; next} found && /^## /{exit} found{print}' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "qFlipper Hub $GITHUB_REF_NAME" --notes-file notes.md assets/*

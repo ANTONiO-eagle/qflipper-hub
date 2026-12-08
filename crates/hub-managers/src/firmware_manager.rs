@@ -1,0 +1,235 @@
+use crate::{backup_manager, file_manager::io, FromRpc};
+use flate2::read::GzDecoder;
+use hub_core::{sanitize_flipper_path, BackupMode, HubError};
+use hub_github::firmware_provider::GitHubFirmwareProvider;
+use hub_rpc::{
+    wrappers::{
+        storage::{StorageRpc, MAX_FILE},
+        system::SystemRpc,
+    },
+    RpcClient,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+    path::Path,
+};
+use tar::Archive;
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize)]
+pub struct Record {
+    pub id: Uuid,
+    pub version: String,
+    pub sha256: String,
+    pub backup: String,
+    pub state: String,
+}
+
+fn unpack(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, HubError> {
+    let mut ark = Archive::new(GzDecoder::new(bytes));
+    let mut next = BTreeMap::new();
+    let mut budget = 32 * 1024 * 1024usize;
+    let mut manifest = None;
+    for (index, entry) in ark.entries().map_err(io)?.enumerate() {
+        if index >= 128 {
+            return Err(bad("Too many firmware archive entries"));
+        }
+        let mut entry = entry.map_err(io)?;
+        let kind = entry.header().entry_type();
+        let file = entry
+            .path()
+            .map_err(io)?
+            .to_str()
+            .ok_or_else(|| bad("Non-UTF-8 firmware path"))?
+            .to_owned();
+        let file = file
+            .strip_prefix("./")
+            .unwrap_or(&file)
+            .trim_end_matches('/');
+        if file.is_empty() && kind.is_dir() {
+            continue;
+        }
+        sanitize_flipper_path(&format!("/ext/{file}"))?;
+        if kind.is_dir() {
+            continue;
+        }
+        if !kind.is_file() || entry.size() > MAX_FILE as u64 || entry.size() > budget as u64 {
+            return Err(bad("Disallowed or oversized firmware entry"));
+        }
+        let mut data = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut data).map_err(io)?;
+        budget -= data.len();
+        if file.rsplit('/').next() == Some("update.fuf")
+            && manifest.replace(file.to_owned()).is_some()
+        {
+            return Err(bad("Several update.fuf files"));
+        }
+        if next.insert(file.to_owned(), data).is_some() {
+            return Err(bad("Duplicate archive path"));
+        }
+    }
+    let manifest = manifest.ok_or_else(|| bad("Missing update.fuf"))?;
+    let prefix = manifest
+        .strip_suffix("update.fuf")
+        .expect("manifest suffix");
+    if next.keys().any(|k| !k.starts_with(prefix)) {
+        return Err(bad("Files outside the update manifest directory"));
+    }
+    let parts: BTreeMap<_, _> = next
+        .into_iter()
+        .map(|(k, v)| (k[prefix.len()..].to_owned(), v))
+        .collect();
+    // Reject a package whose manifest is empty or does not identify a firmware update.
+    let content =
+        std::str::from_utf8(&parts["update.fuf"]).map_err(|_| bad("Manifest is not text"))?;
+    if !content
+        .lines()
+        .any(|l| l.trim() == "Filetype: Flipper firmware upgrade configuration")
+    {
+        return Err(bad("Invalid Flipper update manifest"));
+    }
+    Ok(parts)
+}
+fn bad(s: &str) -> HubError {
+    HubError::InvalidInput(s.into())
+}
+
+pub async fn flash(
+    rpc: &dyn RpcClient,
+    data_dir: &Path,
+    bytes: Vec<u8>,
+    digest: String,
+    version: String,
+) -> Result<Record, HubError> {
+    if version.is_empty() || version.len() > 100 || version.chars().any(char::is_control) {
+        return Err(bad("Invalid version label"));
+    }
+    GitHubFirmwareProvider::verify(&bytes, &digest).map_err(|_| HubError::IntegrityMismatch)?;
+    let entries = unpack(&bytes)?;
+    let (battery, _charging) = SystemRpc::new(rpc)
+        .power_info()
+        .await
+        .map_err(HubError::rpc)?;
+    if battery < 40 {
+        return Err(bad("Charge the Flipper Zero to at least 40% first"));
+    }
+    let backup =
+        backup_manager::backup(rpc, &data_dir.join("backups"), BackupMode::PreUpdateAuto).await?;
+    let root = data_dir.join("firmware");
+    fs::create_dir_all(&root).map_err(io)?;
+    let id = Uuid::new_v4();
+    let mut archive = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(root.join(format!("{id}.tgz")))
+        .map_err(io)?;
+    archive.write_all(&bytes).map_err(io)?;
+    archive.sync_all().map_err(io)?;
+    drop(bytes);
+    let mut record = Record {
+        id,
+        version,
+        sha256: digest,
+        backup: backup.display().to_string(),
+        state: "archived; not installed".into(),
+    };
+    write_record(&root, &record)?;
+    let dest = format!("/ext/update/hub-{}", id.simple());
+    let storage = StorageRpc::new(rpc);
+    for (relative, bytes) in entries {
+        let remote = format!("{dest}/{relative}");
+        storage
+            .ensure_parent(&remote)
+            .await
+            .map_err(HubError::rpc)?;
+        storage
+            .write(&remote, &bytes)
+            .await
+            .map_err(HubError::rpc)?;
+    }
+    let system = SystemRpc::new(rpc);
+    system
+        .update_request(&format!("{dest}/update.fuf"))
+        .await
+        .map_err(HubError::rpc)?;
+    record.state = "manifest accepted; reboot not yet acknowledged".into();
+    write_record(&root, &record)?;
+    system.reboot_update().await.map_err(HubError::rpc)?;
+    record.state = "updater reboot acknowledged; firmware version not verified".into();
+    write_record(&root, &record)?;
+    Ok(record)
+}
+fn write_record(dir: &Path, record: &Record) -> Result<(), HubError> {
+    let temp = dir.join(format!("{}.part", record.id));
+    fs::write(
+        &temp,
+        serde_json::to_vec_pretty(record).map_err(|e| bad(&e.to_string()))?,
+    )
+    .map_err(io)?;
+    fs::rename(temp, dir.join(format!("{}.json", record.id))).map_err(io)
+}
+fn read_record(path: &Path) -> Result<Record, HubError> {
+    if fs::metadata(path).map_err(io)?.len() > 8192 {
+        return Err(bad("Firmware record too large"));
+    }
+    serde_json::from_slice(&fs::read(path).map_err(io)?).map_err(|e| bad(&e.to_string()))
+}
+pub fn history(dir: &Path) -> Result<Vec<Record>, HubError> {
+    let root = dir.join("firmware");
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+    fs::read_dir(root)
+        .map_err(io)?
+        .filter_map(|item| {
+            item.ok()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        })
+        .take(200)
+        .map(|p| read_record(&p))
+        .collect()
+}
+pub async fn rollback(rpc: &dyn RpcClient, dir: &Path, id: &str) -> Result<Record, HubError> {
+    let id = Uuid::parse_str(id).map_err(|_| bad("Invalid archive ID"))?;
+    let root = dir.join("firmware");
+    let record = read_record(&root.join(format!("{id}.json")))?;
+    let data = crate::file_manager::load(&root.join(format!("{id}.tgz"))).await?;
+    flash(rpc, dir, data, record.sha256, record.version).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        for (path, data) in files {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_cksum();
+            builder.append_data(&mut h, path, *data).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+    #[test]
+    fn selects_manifest_and_validates_bundle_structure() {
+        let manifest = b"Filetype: Flipper firmware upgrade configuration\nVersion: 2\n";
+        let bytes = archive(&[
+            ("folder/update.fuf", manifest),
+            ("folder/firmware.bin", b"firmware"),
+        ]);
+        assert_eq!(unpack(&bytes).unwrap()["firmware.bin"], b"firmware");
+        assert!(unpack(&archive(&[("folder/bad.fuf", manifest)])).is_err());
+        assert!(unpack(&archive(&[
+            ("folder/update.fuf", manifest),
+            ("out/firmware.bin", b"firmware")
+        ]))
+        .is_err());
+    }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "hub-ui-flipctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+drm = "0.14"
+font8x8 = "0.3"
+evdev = { version = "0.13", features = ["tokio"] }
+hub-core = { path = "../hub-core" }
+tokio.workspace = true
+tracing.workspace = true

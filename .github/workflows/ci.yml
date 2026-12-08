@@ -1,0 +1,23 @@
+name: Workspace CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.94.0 --profile minimal --component rustfmt --component clippy
+      - run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config protobuf-compiler gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - run: rustup target add aarch64-unknown-linux-gnu
+      - run: bash scripts/fetch_proto.sh
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --all-features
+      - run: cargo build --locked --workspace
+      - run: bash scripts/smoke.sh target/debug
+      - run: cargo build --locked --release --target aarch64-unknown-linux-gnu

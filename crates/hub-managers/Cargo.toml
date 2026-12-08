@@ -1,0 +1,21 @@
+[package]
+name = "hub-managers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tracing.workspace = true
+hub-github = { path = "../hub-github" }
+hub-rpc = { path = "../hub-rpc" }
+hub-transport = { path = "../hub-transport" }
+flate2.workspace = true
+png.workspace = true
+tar.workspace = true
+serde.workspace = true
+prost = "0.13"
+hub-core = { path = "../hub-core" }
+tokio.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
