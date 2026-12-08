@@ -1,6 +1,8 @@
 # Changelog
 
-## [0.9.0] — integration preview
+## [0.9.0] — hardware acceptance candidate
+
+- rc.1: explicit SPI framebuffer flush, current physical key mapping, panel autodetection and read-only preflight, offline panel test mode, package verification before install, ARM64 QEMU smoke test, and hardware acceptance document.
 
 - Integrates eight native Rust crates, generated Protobuf, local typed IPC, USB CDC and paired BLE transport, DFU isolation, bounded file/app management and software renderer.
 - Removes fixed app category lists; uses actual directory names.

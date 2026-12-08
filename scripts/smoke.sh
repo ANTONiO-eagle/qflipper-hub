@@ -5,7 +5,7 @@ work=$(mktemp -d)
 pid=''
 cleanup() { if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; rm -rf "$work"; }
 trap cleanup EXIT
-"$bin/qflipper-hub" --socket "$work/control.sock" --data-dir "$work/data" --usb-serial smoke-no-device >"$work/hub.log" 2>&1 &
+"$bin/qflipper-hub" --socket "$work/control.sock" --data-dir "$work/data" --offline >"$work/hub.log" 2>&1 &
 pid=$!
 for ((i=0;i<50;i++)); do
   if [[ -S "$work/control.sock" ]]; then break; fi
@@ -21,6 +21,8 @@ grep -Eq 'Invalid.*path|[Ii]nvalid.*storage|[Ii]nvalid.*configuration' "$work/ou
 "${cli[@]}" logs | grep -q '"operation": "read"'
 "$bin/qflipper-hub" --render-demo "$work/menu.pgm"
 test "$(wc -c < "$work/menu.pgm")" = 36879
+"$bin/qflipper-hub" --version | grep -q "0.9.0"
+"$bin/hub-cli" --version | grep -q "0.9.0"
 kill "$pid"
 wait "$pid"
 pid=''

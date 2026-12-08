@@ -27,17 +27,29 @@ struct Options {
     socket: Option<PathBuf>,
     #[arg(long, default_value = "./qflipper-hub-data")]
     data_dir: PathBuf,
-    #[arg(long)]
+    #[arg(long, help = "Do not connect to any Flipper Zero; panel-only tests")]
+    offline: bool,
+    #[arg(long, conflicts_with = "offline")]
     usb_serial: Option<String>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "offline")]
     ble: Option<String>,
+    #[arg(
+        long,
+        help = "Auto-detect the Flipper One DRM panel and physical buttons"
+    )]
+    panel: bool,
+    #[arg(
+        long,
+        help = "Report panel and input availability without claiming them"
+    )]
+    panel_check: bool,
     #[arg(long, requires = "input_device")]
     drm_card: Option<PathBuf>,
     #[arg(long, requires = "drm_card")]
     input_device: Option<PathBuf>,
-    #[arg(long, default_value_t = 158)]
+    #[arg(long, default_value_t = 14)]
     back_code: u16,
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 44)]
     escape_code: u16,
     #[arg(long)]
     render_demo: Option<PathBuf>,
@@ -151,7 +163,24 @@ async fn sockets(listener: UnixListener, bus: Arc<ActionDispatcher>) -> io::Resu
 }
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let opts = Options::parse();
+    let mut opts = Options::parse();
+    if opts.panel || opts.panel_check {
+        if opts.drm_card.is_none() {
+            opts.drm_card = Some(hub_ui_flipctl::find_panel()?);
+        }
+        if opts.input_device.is_none() {
+            opts.input_device = Some(hub_ui_flipctl::find_buttons()?);
+        }
+    }
+    if opts.panel_check {
+        hub_ui_flipctl::check_panel(
+            opts.drm_card.as_deref().expect("panel"),
+            opts.input_device.as_deref().expect("buttons"),
+            opts.back_code,
+            opts.escape_code,
+        )?;
+        return Ok(());
+    }
     if let Some(file) = opts.render_demo {
         hub_ui_flipctl::write_preview(&file)?;
         return Ok(());
@@ -173,7 +202,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = opts.socket.unwrap_or_else(ipc::socket_path);
     let (listener, _guard) = listen(&path, opts.group_socket)?;
     let runtime = Runtime::new(opts.data_dir.clone(), opts.usb_serial, opts.ble);
-    runtime.spawn_link_supervisor();
+    if !opts.offline {
+        runtime.spawn_link_supervisor();
+    }
     let frames = runtime.frames();
     let bus = Arc::new(ActionDispatcher::new(runtime));
     let display = async {

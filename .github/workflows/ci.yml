@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.94.0 --profile minimal --component rustfmt --component clippy
-      - run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config protobuf-compiler gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config protobuf-compiler gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
       - run: rustup target add aarch64-unknown-linux-gnu
       - run: bash scripts/fetch_proto.sh
       - run: cargo fmt --all -- --check
@@ -22,6 +22,18 @@ jobs:
       - run: bash scripts/smoke.sh target/debug
       - run: cargo build --locked --release --target aarch64-unknown-linux-gnu
       - run: bash scripts/package.sh aarch64-unknown-linux-gnu
+      - name: Verify packaged ARM64 binaries on CPU emulator
+        shell: bash
+        run: |
+          dir="$PWD/dist/qflipper-hub-aarch64-unknown-linux-gnu"
+          bash "$dir/packaging/install_flipper_os.sh" --check "$dir"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          for name in qflipper-hub hub-cli; do
+            printf '#!/bin/sh\nexec qemu-aarch64 -L /usr/aarch64-linux-gnu "%s/%s" "$@"\n' "$dir" "$name" > "$tmp/$name"
+            chmod +x "$tmp/$name"
+          done
+          bash scripts/smoke.sh "$tmp"
       - uses: actions/upload-artifact@v4
         with:
           name: qflipper-hub-arm64-development-preview

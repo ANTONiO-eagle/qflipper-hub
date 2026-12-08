@@ -1,4 +1,7 @@
-# Verify each device on the local Flipper OS build first. Defaults to headless.
-# Set HUB_ARGS with --drm-card and --input-device plus --back-code and --escape-code.
-# Add --usb-serial to pin the Zero. Add --ble for an already-paired Bluetooth address.
+# Defaults to headless, and does not claim the official FlipCTL panel.
+# For panel-only testing after the official panel service has been stopped manually:
+# HUB_ARGS="--panel --offline"
+# --panel auto-detects the physical panel and button device.
+# Explicit alternative: --drm-card /dev/dri/cardN --input-device /dev/input/eventN
+# Add --usb-serial only for your own Flipper Zero in a later connected test.
 HUB_ARGS=""

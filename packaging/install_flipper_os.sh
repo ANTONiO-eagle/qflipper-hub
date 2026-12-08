@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if (( EUID != 0 )); then echo 'Run this installer as root.' >&2; exit 1; fi
 root=$(cd "$(dirname -- "$0")/.." && pwd)
-if [[ $# != 1 ]]; then echo "Usage: $0 <directory with both verified binaries and SHA256SUMS.txt>" >&2; exit 2; fi
+check_only=false
+if [[ ${1:-} == --check ]]; then check_only=true; shift; fi
+if [[ $# != 1 ]]; then echo "Usage: $0 [--check] <directory with both verified binaries and SHA256SUMS.txt>" >&2; exit 2; fi
 bin=$(cd "$1" && pwd)
 (
   cd "$bin"
@@ -11,6 +12,15 @@ bin=$(cd "$1" && pwd)
   test "$(wc -l < SHA256SUMS.txt)" = 2
   sha256sum --strict -c SHA256SUMS.txt
 )
+for f in 99-flipper-zero.rules qflipper-hub.service qflipper-hub.conf.example; do
+  test -f "$root/packaging/$f"
+done
+if "$check_only"; then echo 'Package integrity and installation files: OK (no system changes)'; exit 0; fi
+if (( EUID != 0 )); then echo 'Run this installer as root.' >&2; exit 1; fi
+# Check loader and architecture compatibility before any system changes.
+"$bin/qflipper-hub" --version
+"$bin/hub-cli" --version
+for cmd in systemctl udevadm getent install useradd groupadd usermod; do command -v "$cmd" >/dev/null; done
 if ! getent group qflipper-hub >/dev/null; then groupadd --system qflipper-hub; fi
 if ! id qflipper-hub >/dev/null 2>&1; then
   useradd --system --gid qflipper-hub --home-dir /var/lib/qflipper-hub --shell /usr/sbin/nologin qflipper-hub

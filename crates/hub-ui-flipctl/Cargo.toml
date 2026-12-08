@@ -12,3 +12,6 @@ evdev = { version = "0.13", features = ["tokio"] }
 hub-core = { path = "../hub-core" }
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

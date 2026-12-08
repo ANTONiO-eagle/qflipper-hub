@@ -6,7 +6,11 @@ use hub_core::{
     action_bus::{ActionDispatcher, ActionSource, DispatchError, HubAction},
     BackupMode, FirmwareSource, FlipperKey, InputType, ReleaseChannel, ScreenFrame128x64,
 };
-use std::{collections::HashMap, io, path::Path};
+use std::{
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+};
 use tokio::{
     sync::watch,
     time::{Duration, Instant},
@@ -50,9 +54,9 @@ fn key(code: KeyCode, back: KeyCode, escape: KeyCode) -> Option<Key> {
         KeyCode::KEY_LEFT => Key::Zero(Left),
         KeyCode::KEY_RIGHT => Key::Zero(Right),
         KeyCode::KEY_ENTER | KeyCode::KEY_OK => Key::Zero(Ok),
-        KeyCode::KEY_F2 => Key::View,
-        KeyCode::KEY_F3 => Key::Edit,
-        KeyCode::KEY_F4 => Key::Run,
+        KeyCode::KEY_F2 | KeyCode::KEY_X => Key::View,
+        KeyCode::KEY_F3 | KeyCode::KEY_V => Key::Edit,
+        KeyCode::KEY_F4 | KeyCode::KEY_B => Key::Run,
         _ => return None,
     })
 }
@@ -127,6 +131,7 @@ fn image(frame: &mut [u8; WIDTH * HEIGHT], source: &ScreenFrame128x64, two: bool
 enum Item {
     Files(String),
     Action(HubAction),
+    DeviceStatus,
     Choices(String, Vec<Row>),
     Firmware,
     Mirror,
@@ -145,11 +150,12 @@ struct Ui {
     held: Held,
     note: String,
     confirm: Option<(String, String)>,
+    confirm_scroll: usize,
 }
 impl Ui {
     fn new() -> Self {
         let actions = [
-            Item::Action(HubAction::Status),
+            Item::DeviceStatus,
             Item::Files("/ext".to_owned()),
             Item::Files("/int".to_owned()),
             Item::Files("/ext/apps".to_owned()),
@@ -181,6 +187,7 @@ impl Ui {
             held: HashMap::new(),
             note: String::new(),
             confirm: None,
+            confirm_scroll: 0,
         }
     }
     fn page(&mut self, title: String, rows: Vec<Row>) {
@@ -200,15 +207,15 @@ impl Ui {
             } else {
                 text(out, 4, 50, "Waiting for Zero frames", 255);
             }
-            text(out, 2, 132, "X Exit   F2 Zoom F3/F4 Capture", 220);
+            text(out, 2, 132, "Esc Exit View Zoom Edit/Run", 220);
             return;
         }
         if let Some((_, label)) = &self.confirm {
             text(out, 4, 8, "Confirm critical operation", 255);
-            for (i, s) in wrap(label).take(7).enumerate() {
+            for (i, s) in wrap(label).skip(self.confirm_scroll).take(7).enumerate() {
                 text(out, 4, 28 + i * 12, &s, 220);
             }
-            text(out, 4, 130, "F4 Confirm    X Reject", 255);
+            text(out, 4, 130, "Run Confirm Esc Cancel ^v", 255);
             return;
         }
         let page = self.stack.last().expect("root page");
@@ -237,7 +244,7 @@ impl Ui {
             4,
             132,
             if self.note.is_empty() {
-                "^ v Move   OK Open   Back Up"
+                "Up/Dn Move OK Open Back Up"
             } else {
                 &self.note
             },
@@ -257,6 +264,7 @@ impl Ui {
             }
             Err(DispatchError::RequiresConfirmation(id)) => {
                 self.confirm = Some((id, label.to_owned()));
+                self.confirm_scroll = 0;
                 None
             }
             Err(e) => {
@@ -283,6 +291,7 @@ impl Ui {
             return;
         };
         let Some(entries) = value.as_array() else {
+            self.result("Operation failed", "Invalid directory response");
             return;
         };
         let mut rows: Vec<Row> = entries
@@ -330,10 +339,25 @@ impl Ui {
                 }),
             ));
         }
+        if rows.is_empty() {
+            rows.push(("Empty folder".into(), Item::Note));
+        }
         self.page(path, rows);
     }
     async fn menu_input(&mut self, bus: &ActionDispatcher, key: Key, data: &Path) {
-        if let Some((id, _)) = &self.confirm {
+        if let Some((id, label)) = &self.confirm {
+            match key {
+                Key::Zero(FlipperKey::Up) => {
+                    self.confirm_scroll = self.confirm_scroll.saturating_sub(1);
+                    return;
+                }
+                Key::Zero(FlipperKey::Down) => {
+                    self.confirm_scroll =
+                        (self.confirm_scroll + 1).min(wrap(label).count().saturating_sub(7));
+                    return;
+                }
+                _ => {}
+            }
             if matches!(key, Key::Run | Key::Esc) {
                 let accept = key == Key::Run;
                 let response = bus.decide(ActionSource::FlipCtlUi, id, accept).await;
@@ -366,6 +390,53 @@ impl Ui {
                     return;
                 };
                 match item {
+                    Item::DeviceStatus => {
+                        if let Some(v) =
+                            self.dispatch(bus, HubAction::Status, "Device status").await
+                        {
+                            let link = v["link"].as_str().unwrap_or("unknown");
+                            let mut rows = vec![(format!("Connection: {link}"), Item::Note)];
+                            if let Some(n) = v["battery_percent"].as_u64() {
+                                rows.push((format!("Battery: {n}%"), Item::Note));
+                            }
+                            if let Some(n) = v["sd_free_bytes"].as_u64() {
+                                rows.push((
+                                    format!("SD free: {} MiB", n / (1024 * 1024)),
+                                    Item::Note,
+                                ));
+                            }
+                            if link == "offline" {
+                                rows.push(("Connect your Flipper Zero".into(), Item::Note));
+                            }
+                            if link == "dfu-isolated" {
+                                rows.push(("DFU: no RPC access".into(), Item::Note));
+                            }
+                            rows.push(("Refresh".into(), Item::DeviceStatus));
+                            if link != "offline" && link != "dfu-isolated" {
+                                rows.push((
+                                    "Details".into(),
+                                    Item::Choices(
+                                        "Details".into(),
+                                        serde_json::to_string_pretty(&v)
+                                            .unwrap_or_default()
+                                            .lines()
+                                            .flat_map(wrap)
+                                            .take(300)
+                                            .map(|line| (line, Item::Note))
+                                            .collect(),
+                                    ),
+                                ));
+                            }
+                            if self
+                                .stack
+                                .last()
+                                .is_some_and(|p| p.title == "Device status")
+                            {
+                                self.stack.pop();
+                            }
+                            self.page("Device status".into(), rows);
+                        }
+                    }
                     Item::Files(path) => self.file_page(bus, path).await,
                     Item::Mirror => {
                         if self
@@ -477,6 +548,70 @@ pub fn write_preview(file: &Path) -> io::Result<()> {
     destination.write_all(&pixels)
 }
 
+pub fn find_panel() -> io::Result<PathBuf> {
+    drm_backend::find_panel()
+}
+pub fn find_buttons() -> io::Result<PathBuf> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir("/sys/class/input")? {
+        let entry = entry?;
+        let node = entry.file_name();
+        if !node.to_str().is_some_and(|s| s.starts_with("event")) {
+            continue;
+        }
+        if std::fs::read_to_string(entry.path().join("device/name"))
+            .is_ok_and(|n| n.trim() == "Flipper One Buttons")
+        {
+            paths.push(PathBuf::from("/dev/input").join(node));
+        }
+    }
+    match paths.len() {
+        1 => Ok(paths.remove(0)),
+        0 => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Flipper One physical buttons not found",
+        )),
+        _ => Err(io::Error::other(
+            "Multiple physical button devices; specify --input-device",
+        )),
+    }
+}
+fn open_buttons(event: &Path, back_code: u16, esc_code: u16) -> io::Result<Device> {
+    if back_code == esc_code
+        || [28, 103, 105, 106, 108, 352].contains(&back_code)
+        || [28, 103, 105, 106, 108, 352].contains(&esc_code)
+    {
+        return Err(io::Error::other(
+            "Back and Esc must be distinct from the D-pad",
+        ));
+    }
+    let input = Device::open(event)?;
+    if !input.supported_keys().is_some_and(|ks| {
+        [
+            KeyCode(back_code),
+            KeyCode(esc_code),
+            KeyCode::KEY_UP,
+            KeyCode::KEY_DOWN,
+            KeyCode::KEY_LEFT,
+            KeyCode::KEY_RIGHT,
+        ]
+        .iter()
+        .all(|&code| ks.contains(code))
+            && (ks.contains(KeyCode::KEY_ENTER) || ks.contains(KeyCode::KEY_OK))
+    }) {
+        return Err(io::Error::other(
+            "Configured input is missing the D-pad, OK, Back or Esc",
+        ));
+    }
+    Ok(input)
+}
+pub fn check_panel(card: &Path, event: &Path, back: u16, esc: u16) -> io::Result<()> {
+    drm_backend::check_panel(card)?;
+    let _ = open_buttons(event, back, esc)?;
+    // No master acquisition, input grab or display writes in this check.
+    println!("DRM card: {}\nPhysical input: {}\nBack: {back}; Esc: {esc}\nInput capabilities: OK; display ownership and actual rendering not tested",card.display(),event.display());
+    Ok(())
+}
 pub async fn run(
     bus: &ActionDispatcher,
     mut frames: watch::Receiver<Option<ScreenFrame128x64>>,
@@ -486,26 +621,11 @@ pub async fn run(
     back_code: u16,
     esc_code: u16,
 ) -> io::Result<()> {
-    if back_code == esc_code
-        || [28, 103, 105, 106, 108, 352].contains(&back_code)
-        || [28, 103, 105, 106, 108, 352].contains(&esc_code)
-    {
-        return Err(io::Error::other(
-            "Back and Esc need distinct keys, separate from the D-pad",
-        ));
-    }
     let back = KeyCode(back_code);
     let escape = KeyCode(esc_code);
-    let input = Device::open(event)?;
-    if !input
-        .supported_keys()
-        .is_some_and(|keys| keys.contains(back) && keys.contains(escape))
-    {
-        return Err(io::Error::other(
-            "Configured evdev device does not advertise both Back and Esc",
-        ));
-    }
+    let mut input = open_buttons(event, back_code, esc_code)?;
     let mut display = drm_backend::Display::open(card)?;
+    input.grab()?;
     let mut events = input.into_event_stream()?;
     let mut ui = Ui::new();
     let mut screen = [0; WIDTH * HEIGHT];
@@ -551,7 +671,10 @@ mod tests {
     use super::*;
     #[test]
     fn back_is_not_escape_and_all_hold_phases_are_available() {
-        let (back, esc) = (KeyCode::KEY_BACK, KeyCode::KEY_ESC);
+        let (back, esc) = (KeyCode::KEY_BACKSPACE, KeyCode::KEY_Z);
+        assert_eq!(key(KeyCode::KEY_X, back, esc), Some(Key::View));
+        assert_eq!(key(KeyCode::KEY_V, back, esc), Some(Key::Edit));
+        assert_eq!(key(KeyCode::KEY_B, back, esc), Some(Key::Run));
         assert_eq!(key(back, back, esc), Some(Key::Zero(FlipperKey::Back)));
         assert_eq!(key(esc, back, esc), Some(Key::Esc));
         let mut held = Held::new();
@@ -580,5 +703,50 @@ mod tests {
         assert_eq!(out.iter().filter(|&&b| b != 0).count(), 4);
         assert_eq!(out[2 * WIDTH + 2], 255);
         assert_eq!(out[3 * WIDTH + 3], 255);
+    }
+
+    struct FakeStatus;
+    #[async_trait::async_trait]
+    impl hub_core::action_bus::ActionExecutor for FakeStatus {
+        async fn execute(
+            &self,
+            action: HubAction,
+            _: u64,
+        ) -> Result<serde_json::Value, hub_core::HubError> {
+            match action {
+                HubAction::Status => Ok(serde_json::json!({"link":"offline"})),
+                HubAction::Ping => Ok(serde_json::json!({"milliseconds":1})),
+                _ => Err(hub_core::HubError::Disconnected),
+            }
+        }
+    }
+    #[tokio::test]
+    async fn device_page_refresh_and_back_work_without_hardware() {
+        let bus = ActionDispatcher::new(std::sync::Arc::new(FakeStatus));
+        let mut ui = Ui::new();
+        let data = Path::new(".");
+        ui.menu_input(&bus, Key::Zero(FlipperKey::Ok), data).await;
+        assert_eq!(ui.stack.len(), 2);
+        assert_eq!(ui.stack.last().unwrap().rows[0].0, "Connection: offline");
+        ui.stack.last_mut().unwrap().selected = 2;
+        ui.menu_input(&bus, Key::Zero(FlipperKey::Ok), data).await;
+        assert_eq!(ui.stack.len(), 2);
+        ui.menu_input(&bus, Key::Zero(FlipperKey::Back), data).await;
+        assert_eq!(ui.stack.len(), 1);
+        let mut pixels = [0; WIDTH * HEIGHT];
+        ui.draw(&mut pixels, None);
+        assert!(pixels.iter().any(|&x| x > 0));
+    }
+    #[test]
+    fn short_physical_back_has_release_and_short() {
+        let now = Instant::now();
+        let mut held = Held::new();
+        let k = FlipperKey::Back;
+        assert_eq!(press(&mut held, k, now), Some(InputType::Press));
+        assert_eq!(
+            release(&mut held, k, now + Duration::from_millis(100)),
+            vec![InputType::Release, InputType::Short]
+        );
+        assert!(held.is_empty());
     }
 }

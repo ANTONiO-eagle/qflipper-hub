@@ -1,14 +1,16 @@
 use crate::{HEIGHT, WIDTH};
 use drm::{
     buffer::{Buffer, DrmFourcc},
-    control::{connector, crtc, dumbbuffer::DumbBuffer, framebuffer, Device as Control},
+    control::{
+        connector, crtc, dumbbuffer::DumbBuffer, framebuffer, ClipRect, Device as Control, Mode,
+    },
     Device,
 };
 use std::{
     fs::{File, OpenOptions},
     io,
     os::fd::{AsFd, BorrowedFd},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 struct Card(File);
@@ -24,8 +26,70 @@ pub struct Display {
     card: Card,
     buffer: Option<DumbBuffer>,
     framebuffer: framebuffer::Handle,
+    connector: connector::Handle,
+    mode: Mode,
+    last: Option<Box<[u8; WIDTH * HEIGHT]>>,
+    needs_modeset_flush: bool,
     previous: crtc::Info,
     previous_connectors: Vec<connector::Handle>,
+}
+pub fn find_panel() -> io::Result<PathBuf> {
+    let mut cards = Vec::new();
+    for entry in std::fs::read_dir("/dev/dri")? {
+        let path = entry?.path();
+        if !path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|s| s.starts_with("card"))
+        {
+            continue;
+        }
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            continue;
+        };
+        if Card(file)
+            .get_driver()
+            .is_ok_and(|d| d.name() == "flipper_one_display")
+        {
+            cards.push(path);
+        }
+    }
+    match cards.len() {
+        1 => Ok(cards.remove(0)),
+        0 => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "No accessible flipper_one_display DRM card",
+        )),
+        _ => Err(io::Error::other(
+            "Multiple Flipper One display cards; specify --drm-card",
+        )),
+    }
+}
+pub fn check_panel(path: &Path) -> io::Result<()> {
+    let card = Card(OpenOptions::new().read(true).write(true).open(path)?);
+    let driver = card.get_driver()?;
+    let resources = card.resource_handles()?;
+    let candidates = resources
+        .connectors()
+        .iter()
+        .filter_map(|&id| card.get_connector(id, false).ok())
+        .filter(|c| {
+            c.state() == connector::State::Connected
+                && c.modes()
+                    .iter()
+                    .any(|m| m.size() == (WIDTH as u16, HEIGHT as u16))
+        })
+        .count();
+    if candidates != 1 {
+        return Err(io::Error::other(format!(
+            "Expected one connected 256x144 connector, found {candidates}"
+        )));
+    }
+    println!(
+        "DRM driver: {:?}; connected 256x144 mode: OK",
+        driver.name()
+    );
+    Ok(())
 }
 impl Display {
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -89,6 +153,10 @@ impl Display {
             card,
             buffer: Some(buffer),
             framebuffer,
+            connector: connector.handle(),
+            mode,
+            last: None,
+            needs_modeset_flush: false,
             previous,
             previous_connectors,
         };
@@ -102,6 +170,9 @@ impl Display {
         Ok(display)
     }
     pub fn show(&mut self, pixels: &[u8; WIDTH * HEIGHT]) -> io::Result<()> {
+        if self.last.as_deref() == Some(pixels) {
+            return Ok(());
+        }
         let buffer = self.buffer.as_mut().expect("display owns its buffer");
         let pitch = buffer.pitch() as usize;
         let mut mapping = self.card.map_dumb_buffer(buffer)?;
@@ -114,6 +185,31 @@ impl Display {
                 dst.copy_from_slice(&[value, value, value, 0]);
             }
         }
+        drop(mapping);
+        // The SPI panel is not scanout memory: notify the DRM driver after writing.
+        // The current upstream driver lacks DIRTYFB; re-commit the same mode/fb.
+        if !self.needs_modeset_flush {
+            match self.card.dirty_framebuffer(
+                self.framebuffer,
+                &[ClipRect::new(0, 0, WIDTH as u16, HEIGHT as u16)],
+            ) {
+                Ok(()) => {}
+                Err(e) if matches!(e.raw_os_error(), Some(22 | 25 | 38 | 95)) => {
+                    self.needs_modeset_flush = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if self.needs_modeset_flush {
+            self.card.set_crtc(
+                self.previous.handle(),
+                Some(self.framebuffer),
+                (0, 0),
+                &[self.connector],
+                Some(self.mode),
+            )?;
+        }
+        self.last = Some(Box::new(*pixels));
         Ok(())
     }
 }
