@@ -14,7 +14,7 @@ done
 [[ -S "$work/control.sock" ]]
 cli=("$bin/hub-cli" --socket "$work/control.sock")
 "${cli[@]}" status | grep -Eq '"link": "(offline|dfu-isolated)"'
-if "${cli[@]}" action '{"action":"delete","path":"/ext/smoke-test"}' </dev/null >"$work/out" 2>&1; then exit 1; fi
+if "${cli[@]}" action '{"action":"delete","path":"/ext/smoke-test","recursive":false}' </dev/null >"$work/out" 2>&1; then exit 1; fi
 grep -q 'require interactive confirmation' "$work/out"
 if "${cli[@]}" ls /ext/../../int >"$work/out" 2>&1; then exit 1; fi
 grep -Eq 'Invalid.*path|[Ii]nvalid.*storage|[Ii]nvalid.*configuration' "$work/out"
