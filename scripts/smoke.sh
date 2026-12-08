@@ -27,7 +27,7 @@ grep -q '"operation": "read"' "$work/logs"
 test "$(wc -c < "$work/menu.pgm")" = 36879
 "$bin/qflipper-hub" --version >"$work/hub-version"
 "$bin/hub-cli" --version >"$work/cli-version"
-grep -Fxq 'qflipper-hub 0.9.0' "$work/hub-version"
+grep -Fxq 'hub-daemon 0.9.0' "$work/hub-version"
 grep -Fxq 'hub-cli 0.9.0' "$work/cli-version"
 kill "$pid"
 wait "$pid"
