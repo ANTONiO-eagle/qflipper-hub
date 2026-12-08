@@ -17,7 +17,7 @@ The last command looks for driver `flipper_one_display`, a connected 256×144 mo
 
 ## 2. Install and test the panel without a Zero
 
-Only use a development board/test image. The installer checks the two hashes and native executable startup before installation; its final message mentions enabling the service, but do not enable it for this first temporary test. it does not enable/start a service, alter official FlipCTL files or kill another display owner.
+Only use a development board/test image. The installer checks the two hashes and native executable startup before installation. It does not enable or start a service, alter official FlipCTL files, or kill another display owner. Its final message mentions enabling the service; do not enable it during this temporary test.
 
 ```sh
 sudo bash packaging/install_flipper_os.sh .

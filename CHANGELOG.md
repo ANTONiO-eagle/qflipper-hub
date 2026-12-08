@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Clarify rc.1 documentation: dynamic on-demand navigation, local digest checks versus hardware verification, separate physical Esc and Linux KEY_X, and temporary test-service activation. No binary functionality changes.
+- Make the native/ARM64 smoke script capture full CLI output before matching it, avoiding intermittent broken pipes from an early-closing grep.
 
 ## [0.9.0] — hardware acceptance candidate
 
