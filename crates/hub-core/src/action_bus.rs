@@ -1,4 +1,7 @@
-use crate::{contracts::SafetyTier, BackupMode, FirmwareSource, FlipperKey, InputType};
+use crate::{
+    contracts::SafetyTier, BackupMode, FirmwareSource, FirmwareVariant, FlipperKey, InputType,
+    LinkPreference,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -23,6 +26,10 @@ pub enum ActionSource {
 #[serde(tag = "action", rename_all = "kebab-case")]
 pub enum HubAction {
     Status,
+    LinkOptions,
+    SelectLink {
+        preference: LinkPreference,
+    },
     Ping,
     List {
         path: String,
@@ -55,6 +62,19 @@ pub enum HubAction {
         path: String,
     },
     Apps,
+    LocalFiles,
+    ImportFile {
+        name: String,
+        directory: String,
+        install_fap: bool,
+    },
+    ArchiveFile {
+        path: String,
+    },
+    RenameFile {
+        path: String,
+        name: String,
+    },
     InstallFap {
         local: PathBuf,
         folder: String,
@@ -65,6 +85,11 @@ pub enum HubAction {
     },
     ListReleases {
         source: FirmwareSource,
+    },
+    StageFirmware {
+        source: FirmwareSource,
+        tag: String,
+        variant: FirmwareVariant,
     },
     History,
     FetchFirmware {
@@ -105,15 +130,19 @@ impl HubAction {
         use HubAction::*;
         match self {
             Status
+            | LinkOptions
             | Ping
             | List { .. }
             | Search { .. }
             | Apps
+            | LocalFiles
             | ListReleases { .. }
             | History
             | Logs => SafetyTier::ReadOnly,
             Delete { .. }
             | Move { .. }
+            | ImportFile { .. }
+            | RenameFile { .. }
             | RemoveFap { .. }
             | Restore { .. }
             | InstallFap { .. }

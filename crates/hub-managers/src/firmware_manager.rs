@@ -25,9 +25,15 @@ pub struct Record {
 }
 
 fn unpack(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, HubError> {
+    unpack_limited(bytes, MAX_FILE, 32 * 1024 * 1024)
+}
+fn unpack_limited(
+    bytes: &[u8],
+    max_entry: usize,
+    mut budget: usize,
+) -> Result<BTreeMap<String, Vec<u8>>, HubError> {
     let mut ark = Archive::new(GzDecoder::new(bytes));
     let mut next = BTreeMap::new();
-    let mut budget = 32 * 1024 * 1024usize;
     let mut manifest = None;
     for (index, entry) in ark.entries().map_err(io)?.enumerate() {
         if index >= 128 {
@@ -52,7 +58,7 @@ fn unpack(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, HubError> {
         if kind.is_dir() {
             continue;
         }
-        if !kind.is_file() || entry.size() > MAX_FILE as u64 || entry.size() > budget as u64 {
+        if !kind.is_file() || entry.size() > max_entry as u64 || entry.size() > budget as u64 {
             return Err(bad("Disallowed or oversized firmware entry"));
         }
         let mut data = Vec::with_capacity(entry.size() as usize);
@@ -89,6 +95,43 @@ fn unpack(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, HubError> {
     }
     Ok(parts)
 }
+pub fn validate_f7(bytes: &[u8]) -> Result<String, HubError> {
+    // Download-only validation also handles the larger extra-apps resource pack.
+    let parts = unpack_limited(bytes, 48 * 1024 * 1024, 64 * 1024 * 1024)?;
+    let manifest =
+        std::str::from_utf8(&parts["update.fuf"]).map_err(|_| bad("Manifest is not text"))?;
+    let field = |key| {
+        let mut values = manifest
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v.trim());
+        let value = values.next().filter(|v| !v.is_empty());
+        if values.next().is_some() {
+            None
+        } else {
+            value
+        }
+    };
+    if field("Target") != Some("7") {
+        return Err(bad("Update does not target Flipper Zero F7"));
+    }
+    for key in ["Loader", "Firmware"] {
+        if field(key)
+            .and_then(|name| parts.get(name))
+            .is_none_or(|file| file.is_empty())
+        {
+            return Err(bad(
+                "Manifest references a missing or empty loader/firmware file",
+            ));
+        }
+    }
+    field("Info")
+        .filter(|info| info.len() <= 120 && !info.chars().any(char::is_control))
+        .map(str::to_owned)
+        .ok_or_else(|| bad("Missing or invalid package version"))
+}
+
 fn bad(s: &str) -> HubError {
     HubError::InvalidInput(s.into())
 }
@@ -225,6 +268,42 @@ mod tests {
         }
         builder.into_inner().unwrap().finish().unwrap()
     }
+    #[test]
+    fn distinguishes_f7_and_other_hardware_and_checks_manifest_files() {
+        let manifest = |target| {
+            format!("Filetype: Flipper firmware upgrade configuration\nVersion: 2\nInfo: 1.5.1\nTarget: {target}\nLoader: updater.bin\nFirmware: firmware.dfu\n")
+        };
+        let package = |target| {
+            archive(&[
+                ("update.fuf", manifest(target).as_bytes()),
+                ("updater.bin", b"u"),
+                ("firmware.dfu", b"f"),
+            ])
+        };
+        assert_eq!(validate_f7(&package(7)).unwrap(), "1.5.1");
+        assert!(validate_f7(&package(18))
+            .unwrap_err()
+            .to_string()
+            .contains("does not target"));
+        assert!(validate_f7(&archive(&[("update.fuf", manifest(7).as_bytes())])).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires local copies of producer update archives"]
+    fn downloaded_publisher_packages_are_f7() {
+        for (variable, expected) in [
+            ("HUB_SAMPLE_OFFICIAL", "1.5.1"),
+            ("HUB_SAMPLE_UNLEASHED", "unlshd-097"),
+            ("HUB_SAMPLE_EXTRA", "unlshd-097e"),
+        ] {
+            let path = std::env::var(variable).unwrap();
+            assert_eq!(
+                validate_f7(&std::fs::read(path).unwrap()).unwrap(),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn selects_manifest_and_validates_bundle_structure() {
         let manifest = b"Filetype: Flipper firmware upgrade configuration\nVersion: 2\n";

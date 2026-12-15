@@ -6,7 +6,7 @@ use crate::{
 };
 use hub_core::{
     action_bus::{ActionExecutor, HubAction},
-    FlipperKey, HubError, InputType, ScreenFrame128x64,
+    FirmwareSource, FlipperKey, HubError, InputType, LinkPreference, ScreenFrame128x64,
 };
 use hub_github::firmware_provider::GitHubFirmwareProvider;
 use hub_rpc::{
@@ -18,7 +18,7 @@ use hub_transport::{
     ble_bluez::BleBluezTransport,
     usb_cdc::UsbCdcTransport,
     usb_events::{UsbChange, UsbEvents},
-    Transport, TransportError,
+    Transport, TransportError, TransportManager,
 };
 use prost::Message;
 use serde::Serialize;
@@ -84,17 +84,39 @@ impl Connection {
 pub struct Runtime {
     connection: watch::Sender<Connection>,
     operation: Mutex<()>,
+    catalog_job: Mutex<()>,
     mirror: Mutex<MirrorSession>,
     offline: FlipperRpcClient,
     frames: watch::Receiver<Option<ScreenFrame128x64>>,
     logs: Mutex<VecDeque<LogLine>>,
     data: PathBuf,
     serial: Option<String>,
-    ble: Option<String>,
+    fixed_link: bool,
+    link_enabled: bool,
+    preference: watch::Sender<LinkPreference>,
 }
 
 impl Runtime {
-    pub fn new(data: PathBuf, serial: Option<String>, ble: Option<String>) -> Arc<Self> {
+    pub fn new(
+        data: PathBuf,
+        serial: Option<String>,
+        ble: Option<String>,
+        link_enabled: bool,
+    ) -> Arc<Self> {
+        let fixed_link = serial.is_some() || ble.is_some();
+        let preference = if let Some(serial) = &serial {
+            LinkPreference::Usb {
+                serial: serial.clone(),
+            }
+        } else if let Some(address) = ble {
+            LinkPreference::PairedBle { address }
+        } else {
+            std::fs::File::open(data.join("connection.json"))
+                .ok()
+                .and_then(|file| serde_json::from_reader(std::io::Read::take(file, 2048)).ok())
+                .filter(|pref| !matches!(pref, LinkPreference::Paused))
+                .unwrap_or_default()
+        };
         let mirror = Mirror::new();
         let frames = mirror.frames.subscribe();
         Arc::new(Self {
@@ -106,6 +128,7 @@ impl Runtime {
             })
             .0,
             operation: Mutex::new(()),
+            catalog_job: Mutex::new(()),
             offline: FlipperRpcClient::new(None),
             mirror: Mutex::new(MirrorSession {
                 mirror,
@@ -115,7 +138,9 @@ impl Runtime {
             logs: Mutex::new(VecDeque::with_capacity(1000)),
             data,
             serial,
-            ble,
+            fixed_link,
+            link_enabled,
+            preference: watch::channel(preference).0,
         })
     }
     pub fn frames(&self) -> watch::Receiver<Option<ScreenFrame128x64>> {
@@ -172,17 +197,40 @@ impl Runtime {
             tracing::info!("USB discovery is using a 2-second compatibility scan");
         }
         let mut inventory = Inventory::scan();
+        let mut desired = self.preference.subscribe();
+        let mut current = desired.borrow_and_update().clone();
+        let mut skip_usb = false;
         let mut identity = Identity::default();
         let mut retry = Duration::from_secs(1);
         let mut ready_to_try = Instant::now();
         let mut last_attempt = None;
         let mut active: Option<Arc<Connected>> = None;
         loop {
+            if desired.has_changed().unwrap_or(false) {
+                current = desired.borrow_and_update().clone();
+                identity = Identity::default();
+                inventory = Inventory::scan();
+                skip_usb = false;
+                last_attempt = None;
+                if let Some(live) = active.take() {
+                    self.detach(live, "Connection selection changed").await;
+                }
+            }
             if let Some(live) = active.take() {
                 let ending = tokio::select! {
                     biased;
-                    change = events.next() => {
+                    _ = desired.changed() => {
+                        current = desired.borrow_and_update().clone();
+                        identity = Identity::default();
                         inventory = Inventory::scan();
+                        skip_usb = false;
+                        last_attempt = None;
+                        Some("Connection selection changed".to_owned())
+                    },
+                    change = events.next() => {
+                        let next = Inventory::scan();
+                        skip_usb &= inventory.same_usb_topology(&next);
+                        inventory = next;
                         let gone = match (&live.target, change) {
                             (Target::Usb(d), UsbChange::Removed(path)) => d.sys_path == path,
                             (Target::Usb(_), UsbChange::Lost) => true,
@@ -204,10 +252,11 @@ impl Runtime {
                 }
                 continue;
             }
-            let target = match inventory.select(
-                self.serial.as_deref(),
-                self.ble.as_deref(),
+            let target = match inventory.select_preferred(
+                &current,
+                self.fixed_link,
                 &identity,
+                skip_usb,
             ) {
                 Selection::Usb(d) => Some(Target::Usb(d.clone())),
                 Selection::Ble(addr) => Some(Target::Ble(addr.into())),
@@ -215,18 +264,26 @@ impl Runtime {
                     self.publish("dfu-isolated", "STM32 DFU detected; RPC disabled", None);
                     None
                 }
+                Selection::Paused => {
+                    self.publish("paused", "Waiting stopped; choose a connection", None);
+                    None
+                }
                 Selection::Waiting => {
                     self.publish("waiting", "No matching Flipper Zero", None);
                     None
                 }
                 Selection::Multiple => {
-                    self.publish("selection-required", "Multiple matching USB ports; use --usb-serial or disconnect the other device", None);
+                    self.publish(
+                        "selection-required",
+                        "Multiple matching USB devices; choose one under Connections",
+                        None,
+                    );
                     None
                 }
                 Selection::Different => {
                     self.publish(
                         "selection-required",
-                        "Different USB identity; restart with an explicit --usb-serial to switch",
+                        "Different USB device; choose it explicitly under Connections",
                         None,
                     );
                     None
@@ -237,8 +294,15 @@ impl Runtime {
                 }
             };
             let Some(target) = target else {
-                events.next().await;
+                tokio::select! {
+                    _ = desired.changed() => {
+                        current = desired.borrow_and_update().clone();
+                        identity = Identity::default();
+                    }
+                    _ = events.next(), if !matches!(current, LinkPreference::Paused) || inventory.dfu => {}
+                }
                 inventory = Inventory::scan();
+                skip_usb = false;
                 last_attempt = None;
                 continue;
             };
@@ -257,7 +321,13 @@ impl Runtime {
             }
             tokio::select! {
                 biased;
-                _ = events.next() => { inventory = Inventory::scan(); continue; },
+                _ = desired.changed() => { current = desired.borrow_and_update().clone(); identity = Identity::default(); inventory = Inventory::scan(); skip_usb = false; last_attempt = None; continue; },
+                _ = events.next() => {
+                    let next = Inventory::scan();
+                    skip_usb &= inventory.same_usb_topology(&next);
+                    inventory = next;
+                    continue;
+                },
                 _ = sleep_until(ready_to_try) => {},
             }
             self.publish("connecting", "Opening port and validating SystemPing", None);
@@ -266,9 +336,19 @@ impl Runtime {
             let attempt = loop {
                 tokio::select! {
                     biased;
-                    change = events.next() => {
+                    _ = desired.changed() => {
+                        current = desired.borrow_and_update().clone();
+                        identity = Identity::default();
                         inventory = Inventory::scan();
-                        let valid = match (&target, inventory.select(self.serial.as_deref(), self.ble.as_deref(), &identity), change) {
+                        skip_usb = false;
+                        last_attempt = None;
+                        break None;
+                    },
+                    change = events.next() => {
+                        let next = Inventory::scan();
+                        skip_usb &= inventory.same_usb_topology(&next);
+                        inventory = next;
+                        let valid = match (&target, inventory.select_preferred(&current, self.fixed_link, &identity, skip_usb), change) {
                             (Target::Usb(d), Selection::Usb(current), UsbChange::Removed(path)) => d.same_attachment(current) && path != d.sys_path,
                             (Target::Usb(d), Selection::Usb(current), UsbChange::Rescan) => d.same_attachment(current),
                             (Target::Ble(_), Selection::Ble(_), _) => true,
@@ -281,10 +361,12 @@ impl Runtime {
             };
             match attempt {
                 Some(Ok(rpc)) => {
-                    inventory = Inventory::scan();
+                    let next = Inventory::scan();
+                    skip_usb &= inventory.same_usb_topology(&next);
+                    inventory = next;
                     let still_selected = match (
                         &target,
-                        inventory.select(self.serial.as_deref(), self.ble.as_deref(), &identity),
+                        inventory.select_preferred(&current, self.fixed_link, &identity, skip_usb),
                     ) {
                         (Target::Usb(d), Selection::Usb(current)) => d.same_attachment(current),
                         (Target::Ble(_), Selection::Ble(_)) => true,
@@ -311,7 +393,20 @@ impl Runtime {
                     retry = Duration::from_secs(1);
                 }
                 Some(Err((phase, reason))) => {
-                    self.publish(phase, reason, None);
+                    if matches!(target, Target::Ble(_)) {
+                        self.publish(
+                            "waiting-ble",
+                            format!("Waiting for paired Zero: {reason}"),
+                            None,
+                        );
+                    } else {
+                        self.publish(phase, reason, None);
+                    }
+                    if matches!(target, Target::Usb(_))
+                        && matches!(current, LinkPreference::PairedBle { .. })
+                    {
+                        skip_usb = true;
+                    }
                     ready_to_try = Instant::now() + retry;
                     retry = (retry * 2).min(Duration::from_secs(20));
                 }
@@ -337,6 +432,89 @@ impl Runtime {
             timestamp_ms,
         });
     }
+    async fn link_options(&self, connection: &Connection) -> Result<Value, HubError> {
+        if !self.link_enabled {
+            return Ok(json!({"enabled": false}));
+        }
+        let inventory = Inventory::scan();
+        let usb: Vec<_> = inventory.usb.iter().map(|d| json!({
+            "label": d.product.as_deref().unwrap_or("Flipper Zero"), "port": d.port_name, "serial": d.serial_number,
+        })).collect();
+        let ble = tokio::time::timeout(
+            Duration::from_secs(3),
+            TransportManager::scan_paired_ble_devices(),
+        )
+        .await;
+        let ble_options: Vec<_> = ble
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .map(|d| json!({"label": d.name, "address": d.address}))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(
+            json!({"enabled":true,"fixed":self.fixed_link,"state":connection.status(),"usb":usb,"ble":ble_options,"ble_scan_timed_out":ble.is_err()}),
+        )
+    }
+
+    async fn select_link(
+        &self,
+        connection: &Connection,
+        preference: LinkPreference,
+    ) -> Result<Value, HubError> {
+        if !self.link_enabled || self.fixed_link {
+            return Err(HubError::InvalidInput(
+                "Connection selection disabled by startup options".into(),
+            ));
+        }
+        match &preference {
+            LinkPreference::Usb { serial } => {
+                let devices = TransportManager::scan_usb_devices();
+                if devices
+                    .iter()
+                    .filter(|d| d.serial_number.as_ref() == Some(serial))
+                    .count()
+                    != 1
+                {
+                    return Err(HubError::InvalidInput(
+                        "Selected USB device is missing or not unique".into(),
+                    ));
+                }
+            }
+            LinkPreference::PairedBle { address } => {
+                let devices = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    TransportManager::scan_paired_ble_devices(),
+                )
+                .await
+                .map_err(|_| HubError::Transport("Bluetooth query timed out".into()))?;
+                if !devices.iter().any(|d| d.address == *address) {
+                    return Err(HubError::InvalidInput(
+                        "Select an already paired Flipper Zero".into(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if connection.active.is_some() && self.revision() != connection.generation {
+            return Err(HubError::Disconnected);
+        }
+        let paused = preference == LinkPreference::Paused;
+        if !paused {
+            let bytes = serde_json::to_vec(&preference).map_err(|e| HubError::Io(e.to_string()))?;
+            let path = self.data.join("connection.json");
+            crate::file_manager::write_local(&path, &bytes, true).await?;
+        }
+        self.preference.send_replace(preference);
+        if let Some(active) = &connection.active {
+            active.rpc.disconnect();
+        }
+        Ok(
+            json!({"status":if paused {"Waiting stopped for this session"} else {"Preferred connection saved"}}),
+        )
+    }
+
     async fn run(&self, connection: &Connection, action: HubAction) -> Result<Value, HubError> {
         use HubAction::*;
         let rpc = connection.active.as_ref().map_or(&self.offline, |c| &c.rpc);
@@ -353,6 +531,7 @@ impl Runtime {
                     | Rollback { .. }
                     | Upload { .. }
                     | InstallFap { .. }
+                    | ImportFile { .. }
                     | Copy { .. }
                     | Restore { .. }
             )
@@ -388,6 +567,8 @@ impl Runtime {
                 }
                 value
             }
+            LinkOptions => self.link_options(connection).await?,
+            SelectLink { preference } => self.select_link(connection, preference).await?,
             Ping => {
                 let t = Instant::now();
                 system.ping(b"hub").await.map_err(HubError::rpc)?;
@@ -434,10 +615,171 @@ impl Runtime {
                 json!(local)
             }
             Mkdir { path } => {
+                file_manager::ensure_remote_available(&storage, &path).await?;
                 storage.mkdir(&path).await.map_err(HubError::rpc)?;
                 json!(path)
             }
             Apps => json!(app_manager::discover(rpc).await?),
+            LocalFiles => {
+                let root = file_manager::local_dir(&self.data, "imports").await?;
+                let archive = file_manager::local_dir(&self.data, "archive").await?;
+                let mut entries = tokio::fs::read_dir(root).await.map_err(file_manager::io)?;
+                let mut imports = Vec::new();
+                while let Some(entry) = entries.next_entry().await.map_err(file_manager::io)? {
+                    if let Some(name) = entry
+                        .file_name()
+                        .to_str()
+                        .filter(|s| file_manager::component(s).is_ok())
+                    {
+                        if entry.file_type().await.map_err(file_manager::io)?.is_file() {
+                            imports.push(name.to_owned());
+                        }
+                    }
+                    if imports.len() == 128 {
+                        break;
+                    }
+                }
+                imports.sort_unstable_by_key(|s| s.to_lowercase());
+                let mut folders = tokio::fs::read_dir(archive)
+                    .await
+                    .map_err(file_manager::io)?;
+                let mut copies = Vec::new();
+                let mut scanned = 0;
+                while let Some(entry) = folders.next_entry().await.map_err(file_manager::io)? {
+                    scanned += 1;
+                    if entry.file_type().await.map_err(file_manager::io)?.is_dir() {
+                        let meta = entry.path().join("source.json");
+                        if let Ok(meta) = tokio::fs::symlink_metadata(&meta).await {
+                            if meta.is_file() && meta.len() <= 2048 {
+                                if let Ok(bytes) =
+                                    tokio::fs::read(entry.path().join("source.json")).await
+                                {
+                                    if let Ok(record) = serde_json::from_slice::<Value>(&bytes) {
+                                        copies.push(record);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if copies.len() == 64 || scanned == 256 {
+                        break;
+                    }
+                }
+                json!({"imports":imports,"copies":copies})
+            }
+            ImportFile {
+                name,
+                directory,
+                install_fap,
+            } => {
+                let name = file_manager::component(&name)?;
+                let folder = file_manager::local_dir(&self.data, "imports").await?;
+                let data = file_manager::load(&folder.join(name)).await?;
+                let destination = if install_fap {
+                    let category = directory.strip_prefix("/ext/apps/").ok_or_else(|| {
+                        HubError::InvalidInput("Choose an existing application category".into())
+                    })?;
+                    if !data.starts_with(b"\x7fELF\x01\x01") || data.get(18..20) != Some(&[40, 0]) {
+                        return Err(HubError::InvalidInput("Expected 32-bit ARM ELF FAP".into()));
+                    }
+                    app_manager::fap_path(category, name)?
+                } else {
+                    hub_core::sanitize_flipper_path(&format!("{directory}/{name}"))?
+                };
+                file_manager::put_new(&storage, &destination, &data).await?;
+                json!({"saved_on_zero":destination,"bytes":data.len(),"fap_api_compatibility_verified": false})
+            }
+            ArchiveFile { path } => {
+                let active = connection.active.as_ref().ok_or(HubError::Disconnected)?;
+                let device = match &active.target {
+                    Target::Usb(d) => d
+                        .serial_number
+                        .clone()
+                        .map(|serial| format!("USB {serial}")),
+                    Target::Ble(addr) => Some(format!("BLE {addr}")),
+                }
+                .unwrap_or_else(|| "USB device without serial".into());
+                let bytes = storage.read(&path).await.map_err(HubError::rpc)?;
+                let root = file_manager::local_dir(&self.data, "archive").await?;
+                let id = uuid::Uuid::new_v4().to_string();
+                let record = json!({"archive_id":id,"source":path,"device":device,"bytes":bytes.len(),"file":format!("archive/{id}/data")});
+                let folder = root.join(&id);
+                tokio::fs::create_dir(&folder)
+                    .await
+                    .map_err(file_manager::io)?;
+                let meta = serde_json::to_vec(&record).map_err(|e| HubError::Io(e.to_string()))?;
+                if let Err(error) = async {
+                    file_manager::write_local(&folder.join("data"), &bytes, false).await?;
+                    file_manager::write_local(&folder.join("source.json"), &meta, false).await
+                }
+                .await
+                {
+                    let _ = tokio::fs::remove_dir_all(folder).await;
+                    return Err(error);
+                }
+                record
+            }
+            RenameFile { path, name } => {
+                let path = hub_core::sanitize_flipper_path(&path)?;
+                let (parent, _) = path
+                    .rsplit_once('/')
+                    .ok_or_else(|| HubError::InvalidInput("Missing parent folder".into()))?;
+                let target = format!("{parent}/{}", file_manager::component(&name)?);
+                file_manager::ensure_remote_available(&storage, &target).await?;
+                storage
+                    .rename(&path, &target)
+                    .await
+                    .map_err(HubError::rpc)?;
+                json!(target)
+            }
+            StageFirmware {
+                source,
+                tag,
+                variant,
+            } => {
+                if !matches!(
+                    source,
+                    FirmwareSource::Official { .. } | FirmwareSource::Unleashed { .. }
+                ) {
+                    return Err(HubError::InvalidInput(
+                        "Choose Flipper Devices or Unleashed".into(),
+                    ));
+                }
+                let provider = GitHubFirmwareProvider::new().map_err(net)?;
+                let release = provider
+                    .releases(&source)
+                    .await
+                    .map_err(net)?
+                    .into_iter()
+                    .find(|r| r.tag == tag)
+                    .ok_or_else(|| {
+                        HubError::InvalidInput(
+                            "Catalog changed; reopen the channel and choose the package again"
+                                .into(),
+                        )
+                    })?;
+                let asset = release
+                    .artifacts
+                    .into_iter()
+                    .find(|f| f.variant == variant)
+                    .ok_or_else(|| {
+                        HubError::InvalidInput("Variant not available in this channel".into())
+                    })?;
+                let bytes = provider.fetch_catalog_asset(&asset).await.map_err(net)?;
+                let (version, bytes) = tokio::task::spawn_blocking(move || {
+                    firmware_manager::validate_f7(&bytes).map(|version| (version, bytes))
+                })
+                .await
+                .map_err(|e| HubError::Io(e.to_string()))??;
+                let root = file_manager::local_dir(&self.data, "firmware-staged").await?;
+                let saved = root.join(format!(
+                    "{}-{}",
+                    uuid::Uuid::new_v4().simple(),
+                    file_manager::component(&asset.name)?
+                ));
+                file_manager::write_local(&saved, &bytes, false).await?;
+                json!({"archive":saved,"version":version,"target":"F7","bytes":bytes.len(),"published_sha256_verified":asset.sha256.is_some(),"flashed":false})
+            }
             InstallFap {
                 local,
                 folder,
@@ -698,7 +1040,16 @@ impl ActionExecutor for Runtime {
             hub_core::contracts::SafetyTier::Destructive => "critical",
         };
         let connection = self.connection.borrow().clone();
-        if matches!(action, Logs) {
+        if matches!(
+            action,
+            ListReleases { .. } | StageFirmware { .. } | FetchFirmware { .. } | History
+        ) {
+            let _guard = self.catalog_job.try_lock().map_err(|_| {
+                HubError::Network("Another firmware catalog action is running".into())
+            })?;
+            return self.run(&connection, action).await;
+        }
+        if matches!(action, Logs | LinkOptions) {
             return self.run(&connection, action).await;
         }
         if revision != connection.generation && !matches!(action, Status) {
@@ -721,6 +1072,9 @@ impl ActionExecutor for Runtime {
                 ))
             }
         };
+        if self.revision() != connection.generation && !matches!(action, Status) {
+            return Err(HubError::Disconnected);
+        }
         if !matches!(
             action,
             Status | StopMirror | Input { .. } | Screenshot | Record | StartMirror

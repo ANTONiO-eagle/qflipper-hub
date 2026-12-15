@@ -779,7 +779,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hub-cli"
-version = "0.9.0"
+version = "0.10.0-dev.1"
 dependencies = [
  "clap",
  "hub-core",
@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "hub-core"
-version = "0.9.0"
+version = "0.10.0-dev.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "hub-daemon"
-version = "0.9.0"
+version = "0.10.0-dev.1"
 dependencies = [
  "clap",
  "hub-core",
@@ -815,19 +815,21 @@ dependencies = [
 
 [[package]]
 name = "hub-github"
-version = "0.9.0"
+version = "0.10.0-dev.1"
 dependencies = [
  "async-trait",
  "hub-core",
  "reqwest",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]
 name = "hub-managers"
-version = "0.9.0"
+version = "0.10.0-dev.1"
 dependencies = [
  "async-trait",
  "flate2",
@@ -847,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "hub-rpc"
-version = "0.9.0"
+version = "0.10.0-dev.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -862,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "hub-transport"
-version = "0.9.0"
+version = "0.10.0-dev.1"
 dependencies = [
  "async-trait",
  "bluer",
@@ -879,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "hub-ui-flipctl"
-version = "0.9.0"
+version = "0.10.0-dev.1"
 dependencies = [
  "async-trait",
  "drm",

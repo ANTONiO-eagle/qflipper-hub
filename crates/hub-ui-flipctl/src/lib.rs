@@ -5,7 +5,8 @@ use evdev::{Device, EventSummary, KeyCode};
 use font8x8::{UnicodeFonts, BASIC_FONTS};
 use hub_core::{
     action_bus::{ActionDispatcher, ActionSource, DispatchError, HubAction},
-    BackupMode, FirmwareSource, FlipperKey, InputType, ReleaseChannel, ScreenFrame128x64,
+    BackupMode, FirmwareSource, FirmwareVariant, FlipperKey, InputType, LinkPreference,
+    ReleaseChannel, ScreenFrame128x64,
 };
 use std::{
     collections::HashMap,
@@ -22,7 +23,7 @@ pub const HEIGHT: usize = 144;
 const LONG: Duration = Duration::from_millis(300);
 const REPEAT: Duration = Duration::from_millis(150);
 const ITEMS: usize = 9;
-const ROOT_ITEMS: [&str; 8] = [
+const ROOT_ITEMS: [&str; 10] = [
     "Device",
     "Files: SD",
     "Files: internal",
@@ -31,6 +32,8 @@ const ROOT_ITEMS: [&str; 8] = [
     "Mirror Flipper Zero",
     "Full backup",
     "Diagnostics",
+    "Connections",
+    "Local archive",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +138,11 @@ enum Item {
     DeviceStatus,
     Choices(String, Vec<Row>),
     Firmware,
+    Catalog(FirmwareSource),
+    Connections,
+    Archive,
+    Imports(String, bool),
+    NameEntry(String, Option<String>),
     Mirror,
     Note,
 }
@@ -144,7 +152,17 @@ struct Page {
     title: String,
     rows: Vec<Row>,
     selected: usize,
+    revision: Option<u64>,
 }
+#[derive(Clone)]
+struct EditName {
+    path: String,
+    rename: bool,
+    text: String,
+    character: usize,
+}
+const NAME_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-_. ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
 #[derive(Clone)]
 struct Ui {
     stack: Vec<Page>,
@@ -156,6 +174,8 @@ struct Ui {
     confirm_scroll: usize,
     request_generation: u64,
     mirror_allowed: bool,
+    edit: Option<EditName>,
+    recent_folders: HashMap<&'static str, (u64, String)>,
 }
 impl Ui {
     fn new() -> Self {
@@ -176,6 +196,8 @@ impl Ui {
                     ("Recent logs".into(), Item::Action(HubAction::Logs)),
                 ],
             ),
+            Item::Connections,
+            Item::Archive,
         ];
         Self {
             stack: vec![Page {
@@ -186,6 +208,7 @@ impl Ui {
                     .zip(actions)
                     .collect(),
                 selected: 0,
+                revision: None,
             }],
             mirror: false,
             two: true,
@@ -195,6 +218,8 @@ impl Ui {
             confirm_scroll: 0,
             request_generation: 0,
             mirror_allowed: true,
+            edit: None,
+            recent_folders: HashMap::new(),
         }
     }
     fn page(&mut self, title: String, rows: Vec<Row>) {
@@ -203,8 +228,34 @@ impl Ui {
                 title,
                 rows,
                 selected: 0,
+                revision: None,
             });
         }
+    }
+    fn device_page(&mut self, title: String, rows: Vec<Row>) {
+        let len = self.stack.len();
+        self.page(title, rows);
+        if self.stack.len() > len {
+            self.stack.last_mut().expect("new page").revision = Some(self.request_generation);
+        }
+    }
+    fn working_message(&self, key: Key) -> &'static str {
+        if self.confirm.is_some() && key == Key::Run {
+            return "Executing confirmed action...";
+        }
+        if let Some((_, item)) = self.stack.last().and_then(|p| p.rows.get(p.selected)) {
+            match item {
+                Item::Catalog(_) => return "Loading firmware catalog...",
+                Item::Action(HubAction::StageFirmware { .. }) => {
+                    return "Downloading F7 package..."
+                }
+                Item::Action(HubAction::ArchiveFile { .. }) => {
+                    return "Copying from Zero to One..."
+                }
+                _ => {}
+            }
+        }
+        "Working... Esc: leave view"
     }
     fn draw(&self, out: &mut [u8; WIDTH * HEIGHT], source: Option<&ScreenFrame128x64>) {
         out.fill(0);
@@ -215,6 +266,31 @@ impl Ui {
                 text(out, 4, 50, "Waiting for Zero frames", 255);
             }
             text(out, 2, 132, "Esc Exit View Zoom Edit/Run", 220);
+            return;
+        }
+        if let Some(edit) = &self.edit {
+            text(
+                out,
+                4,
+                9,
+                if edit.rename {
+                    "Rename on Zero"
+                } else {
+                    "New folder on Zero"
+                },
+                255,
+            );
+            let start = edit.text.len().saturating_sub(28);
+            text(out, 4, 39, &format!("{}_", &edit.text[start..]), 255);
+            text(
+                out,
+                4,
+                68,
+                &format!("Character: [{}]", NAME_CHARS[edit.character] as char),
+                220,
+            );
+            text(out, 4, 106, "Arrows: choose   OK: add", 220);
+            text(out, 4, 132, "Back: del  Run: save  Esc: no", 220);
             return;
         }
         if let Some((_, label)) = &self.confirm {
@@ -330,6 +406,19 @@ impl Ui {
                             name.into(),
                             vec![
                                 (format!("{size} bytes"), Item::Note),
+                                (
+                                    "Copy to One archive".into(),
+                                    Item::Action(HubAction::ArchiveFile {
+                                        path: e["path"].as_str()?.to_owned(),
+                                    }),
+                                ),
+                                (
+                                    "Rename file".into(),
+                                    Item::NameEntry(
+                                        e["path"].as_str()?.to_owned(),
+                                        Some(name.to_owned()),
+                                    ),
+                                ),
                                 ("Delete file".into(), Item::Action(remove)),
                             ],
                         ),
@@ -338,6 +427,26 @@ impl Ui {
             })
             .collect();
         rows.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        rows.insert(
+            0,
+            ("New folder".into(), Item::NameEntry(path.clone(), None)),
+        );
+        rows.insert(
+            1,
+            ("Copy from One".into(), Item::Imports(path.clone(), false)),
+        );
+        if path
+            .strip_prefix("/ext/apps/")
+            .is_some_and(|s| !s.contains('/'))
+        {
+            rows.insert(
+                2,
+                (
+                    "Install FAP from One".into(),
+                    Item::Imports(path.clone(), true),
+                ),
+            );
+        }
         if path.starts_with("/ext") {
             rows.push((
                 "Back up this folder".into(),
@@ -349,12 +458,73 @@ impl Ui {
                 }),
             ));
         }
-        if rows.is_empty() {
-            rows.push(("Empty folder".into(), Item::Note));
+        rows.push(("Refresh folder".into(), Item::Files(path.clone())));
+        if self.stack.last().is_some_and(|page| page.title == path) {
+            self.stack.pop();
         }
-        self.page(path, rows);
+        let picker = if path.starts_with("/ext/apps/") || path == "/ext/apps" {
+            "apps"
+        } else if path.starts_with("/int/") || path == "/int" {
+            "internal"
+        } else {
+            "sd"
+        };
+        self.recent_folders
+            .insert(picker, (self.request_generation, path.clone()));
+        self.device_page(path, rows);
     }
-    async fn menu_input(&mut self, bus: &ActionDispatcher, key: Key, data: &Path) {
+    async fn menu_input(&mut self, bus: &ActionDispatcher, key: Key, _data: &Path) {
+        if let Some(edit) = &mut self.edit {
+            match key {
+                Key::Esc => {
+                    self.edit = None;
+                }
+                Key::Zero(FlipperKey::Up | FlipperKey::Right) => {
+                    edit.character = (edit.character + 1) % NAME_CHARS.len();
+                }
+                Key::Zero(FlipperKey::Down | FlipperKey::Left) => {
+                    edit.character = (edit.character + NAME_CHARS.len() - 1) % NAME_CHARS.len();
+                }
+                Key::Zero(FlipperKey::Back) => {
+                    edit.text.pop();
+                }
+                Key::Zero(FlipperKey::Ok) if edit.text.len() < 60 => {
+                    edit.text.push(NAME_CHARS[edit.character] as char);
+                }
+                Key::Run if !edit.text.is_empty() => {
+                    if self.stack.last().and_then(|p| p.revision) != Some(self.request_generation) {
+                        self.edit = None;
+                        self.result("Connection changed", "Open the folder again; no write sent");
+                        return;
+                    }
+                    let edit = self.edit.take().expect("name entry");
+                    let renaming = edit.rename;
+                    let action = if renaming {
+                        HubAction::RenameFile {
+                            path: edit.path,
+                            name: edit.text,
+                        }
+                    } else {
+                        HubAction::Mkdir {
+                            path: format!("{}/{}", edit.path, edit.text),
+                        }
+                    };
+                    let label = serde_json::to_string(&action).unwrap_or_default();
+                    if let Some(value) = self.dispatch(bus, action, &label).await {
+                        self.result(
+                            if renaming {
+                                "Renamed on Zero"
+                            } else {
+                                "Created on Zero"
+                            },
+                            &value.to_string(),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some((id, label)) = &self.confirm {
             match key {
                 Key::Zero(FlipperKey::Up) => {
@@ -396,6 +566,14 @@ impl Ui {
                 self.note.clear();
             }
             Key::Zero(FlipperKey::Ok | FlipperKey::Right) => {
+                let revision = current.revision;
+                if revision.is_some_and(|rev| rev != self.request_generation) {
+                    self.result(
+                        "Connection changed",
+                        "Open the folder again; no action sent",
+                    );
+                    return;
+                }
                 let Some((name, item)) = current.rows.get(current.selected).cloned() else {
                     return;
                 };
@@ -449,7 +627,31 @@ impl Ui {
                             self.page("Device status".into(), rows);
                         }
                     }
-                    Item::Files(path) => self.file_page(bus, path).await,
+                    Item::Files(path) => {
+                        if self.stack.len() == 1 {
+                            let scope = match path.as_str() {
+                                "/ext" => "sd",
+                                "/int" => "internal",
+                                _ => "apps",
+                            };
+                            if let Some((generation, recent)) = self.recent_folders.get(scope) {
+                                if *generation == self.request_generation && *recent != path {
+                                    self.device_page(
+                                        "Choose folder".into(),
+                                        vec![
+                                            ("Open root folder".into(), Item::Files(path)),
+                                            (
+                                                "Open last folder".into(),
+                                                Item::Files(recent.clone()),
+                                            ),
+                                        ],
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        self.file_page(bus, path).await;
+                    }
                     Item::Mirror => {
                         if !self.mirror_allowed {
                             self.result("Mirror disabled", "This display requires an experimental DRM modeset per frame. Use --experimental-drm-mirror only for hardware tests.");
@@ -463,8 +665,26 @@ impl Ui {
                             self.mirror = true;
                         }
                     }
-                    Item::Choices(title, choices) => self.page(title, choices),
-                    Item::Firmware => self.firmware_menu(data),
+                    Item::Choices(title, choices) => {
+                        if revision.is_some() {
+                            self.device_page(title, choices);
+                        } else {
+                            self.page(title, choices);
+                        }
+                    }
+                    Item::Firmware => self.firmware_menu(),
+                    Item::Catalog(source) => self.catalog(bus, source).await,
+                    Item::Connections => self.connections(bus).await,
+                    Item::Archive => self.local_archive(bus).await,
+                    Item::Imports(directory, fap) => self.imports(bus, directory, fap).await,
+                    Item::NameEntry(path, rename) => {
+                        self.edit = Some(EditName {
+                            path,
+                            rename: rename.is_some(),
+                            text: String::new(),
+                            character: 0,
+                        });
+                    }
                     Item::Action(action) => {
                         let label = serde_json::to_string(&action).unwrap_or_else(|_| name.clone());
                         if let Some(value) = self.dispatch(bus, action, &label).await {
@@ -480,67 +700,289 @@ impl Ui {
             _ => {}
         }
     }
-    fn firmware_menu(&mut self, data: &Path) {
-        let mut rows = vec![
-            (
-                "Official".into(),
-                Item::Action(HubAction::ListReleases {
-                    source: FirmwareSource::Official {
-                        channel: ReleaseChannel::Release,
-                    },
-                }),
-            ),
-            (
-                "Unleashed".into(),
-                Item::Action(HubAction::ListReleases {
-                    source: FirmwareSource::Unleashed {
-                        channel: ReleaseChannel::Release,
-                    },
-                }),
-            ),
-            (
-                "Local firmware history".into(),
-                Item::Action(HubAction::History),
-            ),
+    fn firmware_menu(&mut self) {
+        use ReleaseChannel::*;
+        let official = [
+            ("Release", Release),
+            ("RC (testing)", ReleaseCandidate),
+            ("Dev (unstable)", Dev),
         ];
-        let local = data.join("inbox");
-        for p in std::fs::read_dir(local)
+        let official = official
             .into_iter()
-            .flatten()
-            .flatten()
-            .take(100)
-            .map(|e| e.path())
-        {
-            if p.extension().is_none_or(|x| x != "tgz") {
+            .map(|(label, channel)| {
+                (
+                    label.into(),
+                    Item::Catalog(FirmwareSource::Official { channel }),
+                )
+            })
+            .collect();
+        let unleashed = [("Release", Release), ("Dev (unstable)", Dev)]
+            .into_iter()
+            .map(|(label, channel)| {
+                (
+                    label.into(),
+                    Item::Catalog(FirmwareSource::Unleashed { channel }),
+                )
+            })
+            .collect();
+        self.page(
+            "Zero firmware: download only".into(),
+            vec![
+                (
+                    "Official - Flipper Devices".into(),
+                    Item::Choices("Official firmware (F7)".into(), official),
+                ),
+                (
+                    "Unleashed - DarkFlippers".into(),
+                    Item::Choices("Unleashed firmware (F7)".into(), unleashed),
+                ),
+                (
+                    "Local firmware history".into(),
+                    Item::Action(HubAction::History),
+                ),
+            ],
+        );
+    }
+
+    async fn catalog(&mut self, bus: &ActionDispatcher, source: FirmwareSource) {
+        let title = match &source {
+            FirmwareSource::Official { .. } => "Official F7 packages",
+            _ => "Unleashed F7 packages",
+        };
+        let Some(value) = self
+            .dispatch(
+                bus,
+                HubAction::ListReleases {
+                    source: source.clone(),
+                },
+                title,
+            )
+            .await
+        else {
+            return;
+        };
+        let installed = self
+            .dispatch(bus, HubAction::Status, "Installed version")
+            .await;
+        let installed = installed.as_ref().and_then(|v| {
+            ["firmware_version", "firmware.version"]
+                .into_iter()
+                .find_map(|k| v["device"][k].as_str())
+        });
+        let mut rows = vec![(
+            installed.map_or_else(
+                || "Installed build: unavailable".into(),
+                |v| format!("Installed: {v}"),
+            ),
+            Item::Note,
+        )];
+        for release in value.as_array().into_iter().flatten() {
+            let Some(tag) = release["tag"].as_str() else {
                 continue;
+            };
+            let mut details = Vec::new();
+            let state = match installed {
+                Some(v) if v == tag => "Reported version matches tag",
+                Some(_) => "Tag differs from reported build",
+                None => "No installed version to compare",
+            };
+            details.push((state.into(), Item::Note));
+            if let Some(notes) = release["changelog"]
+                .as_str()
+                .filter(|n| !n.trim().is_empty())
+            {
+                let lines = notes
+                    .lines()
+                    .flat_map(wrap)
+                    .map(|s| (s, Item::Note))
+                    .collect();
+                details.push((
+                    "Read changelog".into(),
+                    Item::Choices("Changelog".into(), lines),
+                ));
             }
-            let digest = p.with_extension("sha256");
-            if !std::fs::symlink_metadata(&digest).is_ok_and(|m| m.is_file() && m.len() <= 256) {
-                continue;
+            for asset in release["artifacts"].as_array().into_iter().flatten() {
+                let Ok(variant) =
+                    serde_json::from_value::<FirmwareVariant>(asset["variant"].clone())
+                else {
+                    continue;
+                };
+                let name = match variant {
+                    FirmwareVariant::Base => "Base",
+                    FirmwareVariant::ExtraApps => "Extra apps",
+                    FirmwareVariant::Compact => "Compact",
+                };
+                let hash = if asset["sha256"].is_string() {
+                    "Publisher SHA-256 available"
+                } else {
+                    "No publisher checksum"
+                };
+                let package = asset["name"].as_str().unwrap_or("Update package");
+                let mut actions: Vec<Row> = wrap(package).map(|s| (s, Item::Note)).collect();
+                actions.push((hash.into(), Item::Note));
+                actions.push((
+                    "Save to One (no flash)".into(),
+                    Item::Action(HubAction::StageFirmware {
+                        source: source.clone(),
+                        tag: tag.to_owned(),
+                        variant,
+                    }),
+                ));
+                details.push((name.into(), Item::Choices(name.into(), actions)));
             }
-            let Ok(sum) = std::fs::read_to_string(digest) else {
-                continue;
-            };
-            let Some(sum) = sum
-                .split_ascii_whitespace()
-                .next()
-                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            else {
-                continue;
-            };
-            let Some(version) = p.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
-                continue;
-            };
             rows.push((
-                format!("Flash {version}"),
-                Item::Action(HubAction::Flash {
-                    local: p,
-                    sha256: sum.into(),
-                    version,
-                }),
+                tag.to_owned(),
+                Item::Choices("Select F7 package".into(), details),
             ));
         }
-        self.page("Firmware".into(), rows);
+        rows.push(("Refresh catalog".into(), Item::Catalog(source)));
+        if self.stack.last().is_some_and(|page| page.title == title) {
+            self.stack.pop();
+        }
+        self.page(title.into(), rows);
+    }
+
+    async fn connections(&mut self, bus: &ActionDispatcher) {
+        let Some(value) = self
+            .dispatch(bus, HubAction::LinkOptions, "Connections")
+            .await
+        else {
+            return;
+        };
+        let mut rows = Vec::new();
+        if value["enabled"].as_bool() != Some(true) {
+            rows.push(("Hardware scan disabled".into(), Item::Note));
+        } else {
+            let state = &value["state"];
+            rows.push((
+                format!("Link: {}", state["link"].as_str().unwrap_or("unknown")),
+                Item::Note,
+            ));
+            if let Some(detail) = state["detail"].as_str() {
+                rows.extend(wrap(detail).map(|line| (line, Item::Note)));
+            }
+            rows.push(("Refresh devices".into(), Item::Connections));
+            if value["fixed"].as_bool() == Some(true) {
+                rows.push(("Fixed by startup settings".into(), Item::Note));
+            } else {
+                rows.push((
+                    "Stop waiting / disconnect".into(),
+                    Item::Action(HubAction::SelectLink {
+                        preference: LinkPreference::Paused,
+                    }),
+                ));
+                rows.push((
+                    "Automatic USB".into(),
+                    Item::Action(HubAction::SelectLink {
+                        preference: LinkPreference::AutoUsb,
+                    }),
+                ));
+                for item in value["usb"].as_array().into_iter().flatten() {
+                    if let Some(serial) = item["serial"].as_str() {
+                        let port = item["port"]
+                            .as_str()
+                            .unwrap_or("?")
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("?");
+                        rows.push((
+                            format!("USB {port}: {}", item["label"].as_str().unwrap_or("Zero")),
+                            Item::Action(HubAction::SelectLink {
+                                preference: LinkPreference::Usb {
+                                    serial: serial.into(),
+                                },
+                            }),
+                        ));
+                    }
+                }
+                for item in value["ble"].as_array().into_iter().flatten() {
+                    if let Some(address) = item["address"].as_str() {
+                        let suffix = address.rsplit(':').next().unwrap_or("?");
+                        rows.push((
+                            format!("BLE {suffix}: {}", item["label"].as_str().unwrap_or("Zero")),
+                            Item::Action(HubAction::SelectLink {
+                                preference: LinkPreference::PairedBle {
+                                    address: address.into(),
+                                },
+                            }),
+                        ));
+                    }
+                }
+                if value["ble_scan_timed_out"].as_bool() == Some(true) {
+                    rows.push(("Bluetooth query timed out".into(), Item::Note));
+                }
+            }
+        }
+        if self
+            .stack
+            .last()
+            .is_some_and(|page| page.title == "Connections")
+        {
+            self.stack.pop();
+        }
+        self.page("Connections".into(), rows);
+    }
+
+    async fn local_archive(&mut self, bus: &ActionDispatcher) {
+        let Some(v) = self
+            .dispatch(bus, HubAction::LocalFiles, "Local archive")
+            .await
+        else {
+            return;
+        };
+        let rows: Vec<Row> = v["copies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|record| {
+                let path = record["source"].as_str()?;
+                let name = path.rsplit('/').next()?.to_owned();
+                let lines = serde_json::to_string_pretty(record)
+                    .ok()?
+                    .lines()
+                    .flat_map(wrap)
+                    .map(|s| (s, Item::Note))
+                    .collect();
+                Some((name, Item::Choices("Archive source".into(), lines)))
+            })
+            .collect();
+        if rows.is_empty() {
+            self.result("Local archive", "No copies on One yet");
+        } else {
+            self.page("Local archive".into(), rows);
+        }
+    }
+
+    async fn imports(&mut self, bus: &ActionDispatcher, directory: String, fap: bool) {
+        let Some(v) = self
+            .dispatch(bus, HubAction::LocalFiles, "Import files")
+            .await
+        else {
+            return;
+        };
+        let mut rows: Vec<Row> = v["imports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let name = item.as_str()?;
+                if fap && !name.to_ascii_lowercase().ends_with(".fap") {
+                    return None;
+                }
+                Some((
+                    name.to_owned(),
+                    Item::Action(HubAction::ImportFile {
+                        name: name.into(),
+                        directory: directory.clone(),
+                        install_fap: fap,
+                    }),
+                ))
+            })
+            .collect();
+        if rows.is_empty() {
+            rows.push(("Put files in One's imports/".into(), Item::Note));
+        }
+        self.device_page("Select local file".into(), rows);
     }
 }
 fn wrap(line: &str) -> impl Iterator<Item = String> {
@@ -717,6 +1159,51 @@ mod tests {
         ui.draw(&mut pixels, None);
         assert!(pixels.iter().any(|&x| x > 0));
     }
+    #[test]
+    fn firmware_menu_separates_publishers_and_has_no_flash_action() {
+        let mut ui = Ui::new();
+        ui.firmware_menu();
+        let rows = &ui.stack.last().unwrap().rows;
+        let Item::Choices(_, official) = &rows[0].1 else {
+            panic!("expected official channels")
+        };
+        let Item::Choices(_, unleashed) = &rows[1].1 else {
+            panic!("expected Unleashed channels")
+        };
+        assert_eq!(official.len(), 3);
+        assert!(matches!(
+            official[1].1,
+            Item::Catalog(FirmwareSource::Official {
+                channel: ReleaseChannel::ReleaseCandidate
+            })
+        ));
+        assert_eq!(unleashed.len(), 2);
+        assert!(matches!(
+            unleashed[1].1,
+            Item::Catalog(FirmwareSource::Unleashed {
+                channel: ReleaseChannel::Dev
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn file_actions_do_not_follow_a_replaced_connection() {
+        let bus = ActionDispatcher::new(std::sync::Arc::new(FakeStatus));
+        let mut ui = Ui::new();
+        ui.device_page(
+            "/ext".into(),
+            vec![(
+                "Rename".into(),
+                Item::NameEntry("/ext/file".into(), Some("file".into())),
+            )],
+        );
+        ui.request_generation += 1;
+        ui.menu_input(&bus, Key::Zero(FlipperKey::Ok), Path::new("."))
+            .await;
+        assert!(ui.edit.is_none());
+        assert_eq!(ui.stack.last().unwrap().title, "Connection changed");
+    }
+
     #[test]
     fn short_physical_back_has_release_and_short() {
         let now = Instant::now();

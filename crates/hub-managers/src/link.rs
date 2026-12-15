@@ -1,3 +1,4 @@
+use hub_core::LinkPreference;
 use hub_transport::{usb_dfu::dfu_present, DiscoveredUsbDevice, TransportManager};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +20,7 @@ impl Target {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Selection<'a> {
     Dfu,
+    Paused,
     Waiting,
     Multiple,
     Different,
@@ -47,6 +49,16 @@ impl Inventory {
         }
     }
 
+    pub fn same_usb_topology(&self, other: &Self) -> bool {
+        self.dfu == other.dfu
+            && self.usb.len() == other.usb.len()
+            && self
+                .usb
+                .iter()
+                .zip(&other.usb)
+                .all(|(a, b)| a.same_attachment(b))
+    }
+
     pub fn select<'a>(
         &'a self,
         pinned: Option<&str>,
@@ -71,6 +83,31 @@ impl Inventory {
             Choose::Multiple => Selection::Multiple,
             Choose::None if !self.usb.is_empty() => Selection::Different,
             Choose::None => Selection::Waiting,
+        }
+    }
+    pub fn select_preferred<'a>(
+        &'a self,
+        preference: &'a LinkPreference,
+        fixed_ble: bool,
+        identity: &Identity,
+        skip_usb: bool,
+    ) -> Selection<'a> {
+        if self.dfu {
+            return Selection::Dfu;
+        }
+        match preference {
+            LinkPreference::AutoUsb => self.select(None, None, identity),
+            LinkPreference::Usb { serial } => self.select(Some(serial), None, identity),
+            LinkPreference::PairedBle { address } => {
+                // Prefer a single cable while waiting, but do not switch an active BLE session.
+                // Never auto-select between two connected USB devices.
+                if !fixed_ble && !skip_usb && self.usb.len() == 1 {
+                    Selection::Usb(&self.usb[0])
+                } else {
+                    Selection::Ble(address)
+                }
+            }
+            LinkPreference::Paused => Selection::Paused,
         }
     }
 }
@@ -121,6 +158,31 @@ mod tests {
         assert_eq!(
             choose(&duplicate, Some("B"), |d| Some(d.1)),
             Choose::Multiple
+        );
+    }
+
+    #[test]
+    fn pause_and_dfu_take_priority_over_paired_ble() {
+        let mut inventory = Inventory {
+            usb: vec![],
+            dfu: false,
+        };
+        let identity = Identity::default();
+        let ble = LinkPreference::PairedBle {
+            address: "AA:00:00:00:00:01".into(),
+        };
+        assert_eq!(
+            inventory.select_preferred(&ble, false, &identity, false),
+            Selection::Ble("AA:00:00:00:00:01")
+        );
+        assert_eq!(
+            inventory.select_preferred(&LinkPreference::Paused, false, &identity, false),
+            Selection::Paused
+        );
+        inventory.dfu = true;
+        assert_eq!(
+            inventory.select_preferred(&ble, false, &identity, false),
+            Selection::Dfu
         );
     }
 

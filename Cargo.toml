@@ -13,7 +13,7 @@ members = [
 
 
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0-dev.1"
 edition = "2021"
 authors = ["qFlipper Hub Team"]
 license = "GPL-3.0-or-later OR MIT"

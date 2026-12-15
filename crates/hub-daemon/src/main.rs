@@ -221,7 +221,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let path = opts.socket.unwrap_or_else(ipc::socket_path);
     let (listener, _guard) = listen(&path, opts.group_socket)?;
-    let runtime = Runtime::new(opts.data_dir.clone(), opts.usb_serial, opts.ble);
+    let runtime = Runtime::new(
+        opts.data_dir.clone(),
+        opts.usb_serial,
+        opts.ble,
+        !opts.offline,
+    );
     if !opts.offline {
         runtime.spawn_link_supervisor();
     }

@@ -105,11 +105,33 @@ pub struct InstalledApp {
     pub size_bytes: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+pub enum LinkPreference {
+    #[default]
+    AutoUsb,
+    Usb {
+        serial: String,
+    },
+    PairedBle {
+        address: String,
+    },
+    Paused,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReleaseChannel {
     Release,
     ReleaseCandidate,
     Dev,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FirmwareVariant {
+    Base,
+    ExtraApps,
+    Compact,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

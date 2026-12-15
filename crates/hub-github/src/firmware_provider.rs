@@ -1,10 +1,12 @@
-use hub_core::{FirmwareSource, ReleaseChannel};
+use crate::firmware_directory;
+use hub_core::{FirmwareSource, FirmwareVariant, ReleaseChannel};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 const MAX_DOWNLOAD: usize = 12 * 1024 * 1024;
+const MAX_CATALOG_PACKAGE: usize = 48 * 1024 * 1024;
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
     #[error(transparent)]
@@ -15,8 +17,12 @@ pub enum ProviderError {
     InvalidDigest,
     #[error("SHA-256 differs from the expected digest")]
     Integrity,
-    #[error("HTTPS required and body must fit in 12 MiB")]
+    #[error("HTTPS required and source size exceeded the configured limit")]
     DownloadLimit,
+    #[error("Invalid firmware catalog: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("No compatible Flipper Zero F7 update packages in this channel")]
+    NoCompatiblePackages,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,20 +30,30 @@ pub struct FirmwareRelease {
     pub tag: String,
     pub prerelease: bool,
     pub artifacts: Vec<FirmwareAsset>,
+    pub changelog: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FirmwareAsset {
     pub name: String,
-    #[serde(rename(deserialize = "browser_download_url"))]
     pub url: String,
-    #[serde(rename(deserialize = "digest"))]
     pub sha256: Option<String>,
+    pub variant: FirmwareVariant,
+}
+#[derive(Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+    digest: Option<String>,
 }
 #[derive(Deserialize)]
 struct ReleaseDto {
     tag_name: String,
     prerelease: bool,
-    assets: Vec<FirmwareAsset>,
+    body: Option<String>,
+    assets: Vec<GitHubAsset>,
+}
+pub(crate) fn valid_digest(d: &str) -> bool {
+    d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub struct GitHubFirmwareProvider(Client);
@@ -45,7 +61,7 @@ impl GitHubFirmwareProvider {
     pub fn new() -> Result<Self, ProviderError> {
         Ok(Self(
             Client::builder()
-                .user_agent("qFlipper-Hub/0.9.0")
+                .user_agent(concat!("qFlipper-Hub/", env!("CARGO_PKG_VERSION")))
                 .https_only(true)
                 .timeout(Duration::from_secs(60))
                 .build()?,
@@ -71,7 +87,7 @@ impl GitHubFirmwareProvider {
         Ok((owner.into(), repo.into()))
     }
     pub fn verify(bytes: &[u8], expected: &str) -> Result<(), ProviderError> {
-        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !valid_digest(expected) {
             return Err(ProviderError::InvalidDigest);
         }
         if !format!("{:x}", Sha256::digest(bytes)).eq_ignore_ascii_case(expected) {
@@ -83,17 +99,13 @@ impl GitHubFirmwareProvider {
         &self,
         source: &FirmwareSource,
     ) -> Result<Vec<FirmwareRelease>, ProviderError> {
-        let (repo, channel, tag) = match source {
-            FirmwareSource::Official { channel } => {
-                ("flipperdevices/flipperzero-firmware", Some(*channel), None)
-            }
-            FirmwareSource::Unleashed { channel } => {
-                ("DarkFlippers/unleashed-firmware", Some(*channel), None)
-            }
+        let (repo, tag) = match source {
+            FirmwareSource::Official { channel } => return self.directory(false, *channel).await,
+            FirmwareSource::Unleashed { channel } => return self.directory(true, *channel).await,
             FirmwareSource::CustomGitHub {
                 repo_url,
                 release_tag,
-            } => (repo_url.as_str(), None, release_tag.as_deref()),
+            } => (repo_url.as_str(), release_tag.as_deref()),
             FirmwareSource::LocalArchive { .. } => return Ok(Vec::new()),
         };
         let (owner, repo) = Self::parse_repo(repo)?;
@@ -129,14 +141,6 @@ impl GitHubFirmwareProvider {
         Ok(response
             .into_iter()
             .filter_map(|r| {
-                match channel {
-                    Some(ReleaseChannel::Release) if r.prerelease => return None,
-                    Some(ReleaseChannel::ReleaseCandidate) if !r.prerelease => return None,
-                    Some(ReleaseChannel::Dev) if !r.tag_name.to_lowercase().contains("dev") => {
-                        return None
-                    }
-                    _ => {}
-                }
                 let artifacts = r
                     .assets
                     .into_iter()
@@ -144,46 +148,102 @@ impl GitHubFirmwareProvider {
                         a.name.to_ascii_lowercase().ends_with(".tgz")
                             || a.name.to_ascii_lowercase().ends_with(".tar.gz")
                     })
-                    .map(|mut a| {
-                        a.sha256 = a
-                            .sha256
+                    .map(|a| FirmwareAsset {
+                        name: a.name,
+                        url: a.browser_download_url,
+                        sha256: a
+                            .digest
                             .as_deref()
                             .and_then(|d| d.strip_prefix("sha256:"))
-                            .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
-                            .map(str::to_owned);
-                        a
+                            .filter(|d| valid_digest(d))
+                            .map(str::to_owned),
+                        variant: FirmwareVariant::Base,
                     })
                     .collect::<Vec<_>>();
                 (!artifacts.is_empty()).then_some(FirmwareRelease {
                     tag: r.tag_name,
                     prerelease: r.prerelease,
+                    changelog: r.body.unwrap_or_default().chars().take(3600).collect(),
                     artifacts,
                 })
             })
             .collect())
     }
+    async fn directory(
+        &self,
+        unleashed: bool,
+        channel: ReleaseChannel,
+    ) -> Result<Vec<FirmwareRelease>, ProviderError> {
+        let endpoint = if unleashed {
+            firmware_directory::UNLEASHED
+        } else {
+            firmware_directory::OFFICIAL
+        };
+        let body = self.read_bounded(endpoint, 512 * 1024).await?;
+        let mut releases = firmware_directory::parse(&body, channel, unleashed)?;
+        // Stable Unleashed variants are assets of the exact corresponding tag.
+        if unleashed && channel == ReleaseChannel::Release {
+            for release in &mut releases {
+                if let Ok(Ok(gh)) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    Box::pin(self.releases(&FirmwareSource::CustomGitHub {
+                        repo_url: "DarkFlippers/unleashed-firmware".into(),
+                        release_tag: Some(release.tag.clone()),
+                    })),
+                )
+                .await
+                {
+                    for asset in release
+                        .artifacts
+                        .iter_mut()
+                        .filter(|a| a.variant != FirmwareVariant::Base)
+                    {
+                        if let Some(found) = gh.iter().flat_map(|r| &r.artifacts).find(|a| a.name == asset.name && a.sha256.is_some() && a.url.starts_with("https://github.com/DarkFlippers/unleashed-firmware/releases/download/")) {
+                            asset.sha256.clone_from(&found.sha256);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(releases)
+    }
     pub async fn download(&self, url: &str, digest: &str) -> Result<Vec<u8>, ProviderError> {
+        if !valid_digest(digest) {
+            return Err(ProviderError::InvalidDigest);
+        }
+        let data = self.read_bounded(url, MAX_DOWNLOAD).await?;
+        Self::verify(&data, digest)?;
+        Ok(data)
+    }
+    pub async fn fetch_catalog_asset(
+        &self,
+        asset: &FirmwareAsset,
+    ) -> Result<Vec<u8>, ProviderError> {
+        let data = self.read_bounded(&asset.url, MAX_CATALOG_PACKAGE).await?;
+        if let Some(sum) = &asset.sha256 {
+            Self::verify(&data, sum)?;
+        }
+        Ok(data)
+    }
+    fn require_https(url: &str) -> Result<(), ProviderError> {
         if !url.starts_with("https://") {
             return Err(ProviderError::DownloadLimit);
         }
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(ProviderError::InvalidDigest);
-        }
+        Ok(())
+    }
+    async fn read_bounded(&self, url: &str, limit: usize) -> Result<Vec<u8>, ProviderError> {
+        Self::require_https(url)?;
         let mut response = self.0.get(url).send().await?.error_for_status()?;
-        if response
-            .content_length()
-            .is_some_and(|n| n > MAX_DOWNLOAD as u64)
-        {
+        if response.content_length().is_some_and(|n| n > limit as u64) {
             return Err(ProviderError::DownloadLimit);
         }
         let mut data = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            if data.len() + chunk.len() > MAX_DOWNLOAD {
+            if data.len() + chunk.len() > limit {
                 return Err(ProviderError::DownloadLimit);
             }
             data.extend_from_slice(&chunk);
         }
-        Self::verify(&data, digest)?;
         Ok(data)
     }
 }

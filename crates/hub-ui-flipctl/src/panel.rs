@@ -305,7 +305,7 @@ pub(super) async fn run(
                         let data = opts.data.to_owned();
                         let bus = bus.clone();
                         skip_menu_result = false;
-                        ui.note = "Working... Esc: leave view".into();
+                        ui.note = next.working_message(key).into();
                         menu_job = Some(tokio::spawn(async move {
                             next.menu_input(&bus, key, &data).await;
                             next
