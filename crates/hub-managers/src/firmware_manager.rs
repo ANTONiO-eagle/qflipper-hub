@@ -10,13 +10,9 @@ use hub_rpc::{
     RpcClient,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::{Read, Write},
-    path::Path,
-};
+use std::{collections::BTreeMap, fs, io::Read, path::Path};
 use tar::Archive;
+use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 #[derive(Serialize, Deserialize)]
@@ -107,8 +103,13 @@ pub async fn flash(
     if version.is_empty() || version.len() > 100 || version.chars().any(char::is_control) {
         return Err(bad("Invalid version label"));
     }
-    GitHubFirmwareProvider::verify(&bytes, &digest).map_err(|_| HubError::IntegrityMismatch)?;
-    let entries = unpack(&bytes)?;
+    let (bytes, digest, entries) = tokio::task::spawn_blocking(move || {
+        GitHubFirmwareProvider::verify(&bytes, &digest).map_err(|_| HubError::IntegrityMismatch)?;
+        let entries = unpack(&bytes)?;
+        Ok::<_, HubError>((bytes, digest, entries))
+    })
+    .await
+    .map_err(|e| HubError::Io(e.to_string()))??;
     let (battery, _charging) = SystemRpc::new(rpc)
         .power_info()
         .await
@@ -119,15 +120,16 @@ pub async fn flash(
     let backup =
         backup_manager::backup(rpc, &data_dir.join("backups"), BackupMode::PreUpdateAuto).await?;
     let root = data_dir.join("firmware");
-    fs::create_dir_all(&root).map_err(io)?;
+    tokio::fs::create_dir_all(&root).await.map_err(io)?;
     let id = Uuid::new_v4();
-    let mut archive = fs::OpenOptions::new()
+    let mut archive = tokio::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(root.join(format!("{id}.tgz")))
+        .await
         .map_err(io)?;
-    archive.write_all(&bytes).map_err(io)?;
-    archive.sync_all().map_err(io)?;
+    archive.write_all(&bytes).await.map_err(io)?;
+    archive.sync_all().await.map_err(io)?;
     drop(bytes);
     let mut record = Record {
         id,
@@ -136,7 +138,7 @@ pub async fn flash(
         backup: backup.display().to_string(),
         state: "archived; not installed".into(),
     };
-    write_record(&root, &record)?;
+    write_record(&root, &record).await?;
     let dest = format!("/ext/update/hub-{}", id.simple());
     let storage = StorageRpc::new(rpc);
     for (relative, bytes) in entries {
@@ -156,20 +158,23 @@ pub async fn flash(
         .await
         .map_err(HubError::rpc)?;
     record.state = "manifest accepted; reboot not yet acknowledged".into();
-    write_record(&root, &record)?;
+    write_record(&root, &record).await?;
     system.reboot_update().await.map_err(HubError::rpc)?;
     record.state = "updater reboot acknowledged; firmware version not verified".into();
-    write_record(&root, &record)?;
+    write_record(&root, &record).await?;
     Ok(record)
 }
-fn write_record(dir: &Path, record: &Record) -> Result<(), HubError> {
+async fn write_record(dir: &Path, record: &Record) -> Result<(), HubError> {
     let temp = dir.join(format!("{}.part", record.id));
-    fs::write(
+    tokio::fs::write(
         &temp,
         serde_json::to_vec_pretty(record).map_err(|e| bad(&e.to_string()))?,
     )
+    .await
     .map_err(io)?;
-    fs::rename(temp, dir.join(format!("{}.json", record.id))).map_err(io)
+    tokio::fs::rename(temp, dir.join(format!("{}.json", record.id)))
+        .await
+        .map_err(io)
 }
 fn read_record(path: &Path) -> Result<Record, HubError> {
     if fs::metadata(path).map_err(io)?.len() > 8192 {
@@ -196,7 +201,10 @@ pub fn history(dir: &Path) -> Result<Vec<Record>, HubError> {
 pub async fn rollback(rpc: &dyn RpcClient, dir: &Path, id: &str) -> Result<Record, HubError> {
     let id = Uuid::parse_str(id).map_err(|_| bad("Invalid archive ID"))?;
     let root = dir.join("firmware");
-    let record = read_record(&root.join(format!("{id}.json")))?;
+    let record_path = root.join(format!("{id}.json"));
+    let record = tokio::task::spawn_blocking(move || read_record(&record_path))
+        .await
+        .map_err(|e| HubError::Io(e.to_string()))??;
     let data = crate::file_manager::load(&root.join(format!("{id}.tgz"))).await?;
     flash(rpc, dir, data, record.sha256, record.version).await
 }

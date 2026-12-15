@@ -31,13 +31,23 @@ struct Options {
     offline: bool,
     #[arg(long, conflicts_with = "offline")]
     usb_serial: Option<String>,
-    #[arg(long, conflicts_with = "offline")]
+    #[arg(long, conflicts_with_all = ["offline", "usb_serial"], help = "Use only this paired BLE address; never auto-switch between BLE and USB")]
     ble: Option<String>,
     #[arg(
         long,
         help = "Auto-detect the Flipper One DRM panel and physical buttons"
     )]
     panel: bool,
+    #[arg(
+        long,
+        help = "Allow continuous mirror frames if DRM lacks DIRTYFB; hardware testing only"
+    )]
+    experimental_drm_mirror: bool,
+    #[arg(
+        long,
+        help = "Log timing and bounded-queue diagnostics; no frame contents"
+    )]
+    diagnostics: bool,
     #[arg(
         long,
         help = "Report panel and input availability without claiming them"
@@ -161,24 +171,29 @@ async fn sockets(listener: UnixListener, bus: Arc<ActionDispatcher>) -> io::Resu
         }
     }
 }
-#[tokio::main(worker_threads = 2)]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut opts = Options::parse();
-    if opts.panel || opts.panel_check {
-        if opts.drm_card.is_none() {
-            opts.drm_card = Some(hub_ui_flipctl::find_panel()?);
-        }
-        if opts.input_device.is_none() {
-            opts.input_device = Some(hub_ui_flipctl::find_buttons()?);
-        }
-    }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result
+}
+
+fn panel_paths(card: Option<PathBuf>, input: Option<PathBuf>) -> io::Result<(PathBuf, PathBuf)> {
+    Ok((
+        card.map_or_else(hub_ui_flipctl::find_panel, Ok)?,
+        input.map_or_else(hub_ui_flipctl::find_buttons, Ok)?,
+    ))
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let opts = Options::parse();
     if opts.panel_check {
-        hub_ui_flipctl::check_panel(
-            opts.drm_card.as_deref().expect("panel"),
-            opts.input_device.as_deref().expect("buttons"),
-            opts.back_code,
-            opts.escape_code,
-        )?;
+        let (card, input) = panel_paths(opts.drm_card, opts.input_device)?;
+        hub_ui_flipctl::check_panel(&card, &input, opts.back_code, opts.escape_code)?;
         return Ok(());
     }
     if let Some(file) = opts.render_demo {
@@ -186,6 +201,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     tracing_subscriber::fmt()
+        .with_max_level(if opts.diagnostics {
+            tracing::Level::DEBUG
+        } else {
+            tracing::Level::INFO
+        })
         .with_writer(std::io::stderr)
         .init();
     if !opts.data_dir.exists() {
@@ -207,31 +227,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let frames = runtime.frames();
     let bus = Arc::new(ActionDispatcher::new(runtime));
+    let (panel_stop, stop) = tokio::sync::watch::channel(false);
     let display = async {
-        match (opts.drm_card, opts.input_device) {
-            (Some(card), Some(input)) => {
-                hub_ui_flipctl::run(
-                    &bus,
-                    frames,
-                    &card,
-                    &input,
-                    &opts.data_dir,
-                    opts.back_code,
-                    opts.escape_code,
-                )
-                .await
+        if opts.panel || opts.drm_card.is_some() {
+            let paths =
+                tokio::task::spawn_blocking(move || panel_paths(opts.drm_card, opts.input_device))
+                    .await;
+            let (card, input) = match paths {
+                Ok(Ok(paths)) => paths,
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "Panel discovery failed; running headless");
+                    return;
+                }
+                Err(error) => {
+                    tracing::error!(%error, "Panel discovery worker failed; running headless");
+                    return;
+                }
+            };
+            let result = hub_ui_flipctl::run(
+                bus.clone(),
+                frames,
+                hub_ui_flipctl::PanelOptions {
+                    card: &card,
+                    event: &input,
+                    data: &opts.data_dir,
+                    back_code: opts.back_code,
+                    esc_code: opts.escape_code,
+                    experimental_drm_mirror: opts.experimental_drm_mirror,
+                    stop,
+                },
+            )
+            .await;
+            if let Err(error) = result {
+                tracing::error!(%error, "Panel unavailable; USB and local socket remain active");
             }
-            _ => std::future::pending::<io::Result<()>>().await,
         }
     };
+    tokio::pin!(display);
+    let mut panel_done = false;
+    let serve = sockets(listener, bus.clone());
+    tokio::pin!(serve);
     let mut termination =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tracing::info!(socket=%path.display(),"qFlipper Hub is ready");
-    tokio::select! {
-      e=sockets(listener,bus.clone())=>e?,
-      e=display=>e?,
-      _=tokio::signal::ctrl_c()=>{},
-      _=termination.recv()=>{},
+    let outcome = loop {
+        tokio::select! {
+          e=&mut serve=>break e,
+          _=&mut display, if !panel_done=>panel_done = true,
+          _=tokio::signal::ctrl_c()=>break Ok(()),
+          _=termination.recv()=>break Ok(()),
+        }
+    };
+    panel_stop.send_replace(true);
+    if !panel_done {
+        let _ = tokio::time::timeout(Duration::from_millis(500), &mut display).await;
     }
+    outcome?;
     Ok(())
 }

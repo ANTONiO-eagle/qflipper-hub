@@ -48,44 +48,106 @@ pub async fn backup(
     if roots.is_empty() || roots.len() > 32 {
         return Err(HubError::InvalidInput("Select 1–32 backup roots".into()));
     }
-    fs::create_dir_all(dir).map_err(io)?;
+    tokio::fs::create_dir_all(dir).await.map_err(io)?;
     let id = Uuid::new_v4();
     let temp = dir.join(format!(".{id}.part"));
     let dest = dir.join(format!("{id}.tar.gz"));
-    let result = write_archive(rpc, &temp, roots).await;
-    if let Err(e) = result {
-        let _ = fs::remove_file(&temp);
-        return Err(e);
+    let (writer, inbox) = tokio::sync::mpsc::channel(1);
+    let task = tokio::task::spawn_blocking(move || finish_archive(inbox, temp, dest));
+    let result = read_for_archive(rpc, &writer, roots).await;
+    if result.is_ok() {
+        let _ = writer.send(ArchiveItem::Finish).await;
     }
-    fs::rename(&temp, &dest).map_err(io)?;
-    Ok(dest)
+    drop(writer);
+    let archived = task.await.map_err(|e| HubError::Io(e.to_string()))?;
+    match result {
+        Err(HubError::Io(s)) if s == "Archive writer closed" => archived,
+        Err(error) => Err(error),
+        Ok(()) => archived,
+    }
 }
 
-async fn write_archive(
+enum ArchiveItem {
+    Entry {
+        path: String,
+        directory: bool,
+        bytes: Vec<u8>,
+    },
+    Finish,
+}
+
+fn finish_archive(
+    mut inbox: tokio::sync::mpsc::Receiver<ArchiveItem>,
+    temp: PathBuf,
+    dest: PathBuf,
+) -> Result<PathBuf, HubError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&temp)
+        .map_err(io)?;
+    let result = (|| {
+        let mut archive = Builder::new(GzEncoder::new(file, Compression::fast()));
+        while let Some(item) = inbox.blocking_recv() {
+            match item {
+                ArchiveItem::Entry {
+                    path,
+                    directory,
+                    bytes,
+                } => {
+                    let mut header = Header::new_gnu();
+                    if directory {
+                        header.set_entry_type(EntryType::Directory);
+                    }
+                    header.set_mode(if directory { 0o700 } else { 0o600 });
+                    header.set_size(bytes.len() as u64);
+                    header.set_cksum();
+                    archive
+                        .append_data(&mut header, &path[1..], bytes.as_slice())
+                        .map_err(io)?;
+                }
+                ArchiveItem::Finish => {
+                    archive
+                        .into_inner()
+                        .map_err(io)?
+                        .finish()
+                        .map_err(io)?
+                        .sync_all()
+                        .map_err(io)?;
+                    fs::rename(&temp, &dest).map_err(io)?;
+                    return Ok(dest);
+                }
+            }
+        }
+        Err(HubError::Io(
+            "Backup interrupted; incomplete archive removed".into(),
+        ))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+async fn read_for_archive(
     rpc: &dyn RpcClient,
-    temp: &Path,
+    writer: &tokio::sync::mpsc::Sender<ArchiveItem>,
     roots: Vec<String>,
 ) -> Result<(), HubError> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut tar = Builder::new(GzEncoder::new(
-        fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(temp)
-            .map_err(io)?,
-        Compression::fast(),
-    ));
     let storage = StorageRpc::new(rpc);
     let mut pending = Vec::new();
     for p in roots {
         pending.push((sanitize_flipper_path(&p)?, true));
     }
     while let Some((path, dir)) = pending.pop() {
-        let mut header = Header::new_gnu();
+        // Reserve before materializing the next payload to keep at most one queued file.
+        let slot = writer
+            .reserve()
+            .await
+            .map_err(|_| HubError::Io("Archive writer closed".into()))?;
         let bytes = if dir {
-            header.set_entry_type(EntryType::Directory);
-            header.set_mode(0o700);
             let entries = storage.list(&path).await.map_err(HubError::rpc)?;
             if pending.len() + entries.len() > 8192 {
                 return Err(HubError::InvalidInput(
@@ -97,20 +159,15 @@ async fn write_archive(
             }
             Vec::new()
         } else {
-            header.set_mode(0o600);
             storage.read(&path).await.map_err(HubError::rpc)?
         };
-        header.set_size(bytes.len() as u64);
-        header.set_cksum();
-        tar.append_data(&mut header, &path[1..], bytes.as_slice())
-            .map_err(io)?;
+        slot.send(ArchiveItem::Entry {
+            path,
+            directory: dir,
+            bytes,
+        });
     }
-    tar.into_inner()
-        .map_err(io)?
-        .finish()
-        .map_err(io)?
-        .sync_all()
-        .map_err(io)
+    Ok(())
 }
 
 pub async fn restore(

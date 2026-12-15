@@ -184,6 +184,17 @@ impl ActionDispatcher {
         source: ActionSource,
         action: HubAction,
     ) -> Result<Value, DispatchError> {
+        self.dispatch_at(source, action, self.revision()).await
+    }
+    pub fn revision(&self) -> u64 {
+        self.backend.revision()
+    }
+    pub async fn dispatch_at(
+        &self,
+        source: ActionSource,
+        action: HubAction,
+        revision: u64,
+    ) -> Result<Value, DispatchError> {
         let tier = action.safety_tier();
         let automated = matches!(
             source,
@@ -196,17 +207,14 @@ impl ActionDispatcher {
             if pending.len() >= 16 {
                 return Err(DispatchError::TooManyPending);
             }
-            pending.insert(
-                id.clone(),
-                (Instant::now(), action.clone(), self.backend.revision()),
-            );
+            pending.insert(id.clone(), (Instant::now(), action.clone(), revision));
             let _ = self.events.send(HubEvent::ConfirmationRequired {
                 pending_id: id.clone(),
                 action,
             });
             return Err(DispatchError::RequiresConfirmation(id));
         }
-        self.execute(action, self.backend.revision()).await
+        self.execute(action, revision).await
     }
     pub async fn decide(
         &self,

@@ -5,6 +5,10 @@ use thiserror::Error;
 pub enum TransportError {
     #[error("Device not found")]
     NotFound,
+    #[error("Permission denied opening the USB console; check udev and the service account’s dialout group")]
+    AccessDenied,
+    #[error("USB console is in use; close the other serial client")]
+    Busy,
     #[error("Connection lost: {0}")]
     Disconnected(String),
     #[error("I/O failure: {0}")]

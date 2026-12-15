@@ -1,2 +1,6 @@
-# DMA/DFU intentionally receive no added permissions. Allow only the CDC console.
-SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", ATTRS{manufacturer}=="Flipper Devices Inc.", ATTRS{product}=="Flipper Control Virtual ComPort", MODE="0660", GROUP="dialout", ENV{ID_MM_DEVICE_IGNORE}="1", TAG+="uaccess"
+# Scope to the Flipper Zero CLI CDC interface (00); no additional DFU access.
+SUBSYSTEM!="tty", GOTO="qflipper_hub_end"
+KERNEL!="ttyACM[0-9]*", GOTO="qflipper_hub_end"
+ATTRS{bInterfaceNumber}=="00", ATTRS{bInterfaceClass}=="02", ENV{.QFLIPPER_HUB_CLI}="1"
+ENV{.QFLIPPER_HUB_CLI}=="1", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", ATTRS{manufacturer}=="Flipper Devices Inc.", MODE="0660", GROUP="dialout", ENV{ID_MM_DEVICE_IGNORE}="1", TAG+="qflipper_hub"
+LABEL="qflipper_hub_end"

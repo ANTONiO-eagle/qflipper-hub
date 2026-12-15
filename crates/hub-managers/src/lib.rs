@@ -2,6 +2,7 @@ mod app_manager;
 mod backup_manager;
 mod file_manager;
 mod firmware_manager;
+mod link;
 mod remote_control;
 mod runtime;
 pub use runtime::Runtime;

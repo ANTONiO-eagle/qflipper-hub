@@ -22,6 +22,37 @@ impl AsFd for Card {
 impl Device for Card {}
 impl Control for Card {}
 
+#[derive(Default)]
+struct FlushPolicy {
+    needs_modeset: bool,
+}
+impl FlushPolicy {
+    fn commit(
+        &mut self,
+        allow_modeset: bool,
+        dirty: impl FnOnce() -> io::Result<()>,
+        modeset: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !self.needs_modeset {
+            match dirty() {
+                Ok(()) => return Ok(()),
+                // ENOTTY, ENOSYS, EOPNOTSUPP. EINVAL is not reliable proof that the ioctl is absent.
+                Err(error) if matches!(error.raw_os_error(), Some(25 | 38 | 95)) => {
+                    self.needs_modeset = true
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !allow_modeset {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DRM mirror requires experimental modeset",
+            ));
+        }
+        modeset()
+    }
+}
+
 pub struct Display {
     card: Card,
     buffer: Option<DumbBuffer>,
@@ -29,7 +60,7 @@ pub struct Display {
     connector: connector::Handle,
     mode: Mode,
     last: Option<Box<[u8; WIDTH * HEIGHT]>>,
-    needs_modeset_flush: bool,
+    flush: FlushPolicy,
     previous: crtc::Info,
     previous_connectors: Vec<connector::Handle>,
 }
@@ -156,7 +187,7 @@ impl Display {
             connector: connector.handle(),
             mode,
             last: None,
-            needs_modeset_flush: false,
+            flush: FlushPolicy::default(),
             previous,
             previous_connectors,
         };
@@ -169,7 +200,11 @@ impl Display {
         )?;
         Ok(display)
     }
-    pub fn show(&mut self, pixels: &[u8; WIDTH * HEIGHT]) -> io::Result<()> {
+    pub fn uses_modeset(&self) -> bool {
+        self.flush.needs_modeset
+    }
+
+    pub fn show(&mut self, pixels: &[u8; WIDTH * HEIGHT], allow_modeset: bool) -> io::Result<()> {
         if self.last.as_deref() == Some(pixels) {
             return Ok(());
         }
@@ -186,30 +221,28 @@ impl Display {
             }
         }
         drop(mapping);
-        // The SPI panel is not scanout memory: notify the DRM driver after writing.
-        // The current upstream driver lacks DIRTYFB; re-commit the same mode/fb.
-        if !self.needs_modeset_flush {
-            match self.card.dirty_framebuffer(
-                self.framebuffer,
-                &[ClipRect::new(0, 0, WIDTH as u16, HEIGHT as u16)],
-            ) {
-                Ok(()) => {}
-                Err(e) if matches!(e.raw_os_error(), Some(22 | 25 | 38 | 95)) => {
-                    self.needs_modeset_flush = true;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        if self.needs_modeset_flush {
-            self.card.set_crtc(
-                self.previous.handle(),
-                Some(self.framebuffer),
-                (0, 0),
-                &[self.connector],
-                Some(self.mode),
-            )?;
-        }
-        self.last = Some(Box::new(*pixels));
+        // Notify the SPI panel after updating its buffer; a modeset during mirroring is opt-in.
+        self.flush.commit(
+            allow_modeset,
+            || {
+                self.card.dirty_framebuffer(
+                    self.framebuffer,
+                    &[ClipRect::new(0, 0, WIDTH as u16, HEIGHT as u16)],
+                )
+            },
+            || {
+                self.card.set_crtc(
+                    self.previous.handle(),
+                    Some(self.framebuffer),
+                    (0, 0),
+                    &[self.connector],
+                    Some(self.mode),
+                )
+            },
+        )?;
+        self.last
+            .get_or_insert_with(|| Box::new([0; WIDTH * HEIGHT]))
+            .copy_from_slice(pixels);
         Ok(())
     }
 }
@@ -228,5 +261,51 @@ impl Drop for Display {
             let _ = self.card.destroy_dumb_buffer(b);
         }
         let _ = self.card.release_master_lock();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirror_does_not_modeset_if_dirtyfb_becomes_unavailable_after_boot() {
+        let mut policy = FlushPolicy::default();
+        policy
+            .commit(true, || Ok(()), || panic!("initial DIRTYFB succeeded"))
+            .unwrap();
+        let err = policy
+            .commit(
+                false,
+                || Err(io::Error::from_raw_os_error(38)),
+                || panic!("mirror must not modeset"),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(policy.needs_modeset);
+        policy
+            .commit(
+                true,
+                || panic!("unsupported DIRTYFB should not be retried"),
+                || Ok(()),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn invalid_dirtyfb_does_not_trigger_modeset() {
+        let mut policy = FlushPolicy::default();
+        assert_eq!(
+            policy
+                .commit(
+                    true,
+                    || Err(io::Error::from_raw_os_error(22)),
+                    || panic!("invalid update is not missing DIRTYFB")
+                )
+                .unwrap_err()
+                .raw_os_error(),
+            Some(22)
+        );
+        assert!(!policy.needs_modeset);
     }
 }

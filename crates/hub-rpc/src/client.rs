@@ -4,8 +4,11 @@ use async_trait::async_trait;
 use bytes::BytesMut;
 use hub_transport::{Transport, TransportError};
 use prost::Message;
-use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    sync::{broadcast, mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore},
+    time::{timeout_at, Instant},
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RpcError {
@@ -19,6 +22,8 @@ pub enum RpcError {
     NoTransport,
     #[error("RPC actor closed")]
     ActorClosed,
+    #[error("RPC busy; request was not sent")]
+    Busy,
     #[error("RPC timed out; operation result is unknown")]
     Timeout,
     #[error("RPC device status {0}")]
@@ -35,15 +40,13 @@ pub const MAX_TRANSFER: usize = 16 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub enum RpcStreamEvent {
     GuiScreenFrame(Box<[u8; 1024]>),
-    TransportDropped(String),
 }
 
-enum Request {
-    Call(
-        Vec<Content>,
-        oneshot::Sender<Result<Vec<Content>, RpcError>>,
-    ),
-    Link(Option<Box<dyn Transport>>, oneshot::Sender<()>),
+struct Request {
+    parts: Vec<Content>,
+    start_by: Instant,
+    permit: OwnedSemaphorePermit,
+    reply: oneshot::Sender<Result<Vec<Content>, RpcError>>,
 }
 
 #[async_trait]
@@ -55,41 +58,74 @@ pub trait RpcClient: Send + Sync {
     fn subscribe_events(&self) -> broadcast::Receiver<RpcStreamEvent>;
 }
 
+/// A client is bound to exactly one physical session. It can never attach to a replacement link.
 pub struct FlipperRpcClient {
     requests: mpsc::Sender<Request>,
+    in_flight: Arc<Semaphore>,
     events: broadcast::Sender<RpcStreamEvent>,
+    stop: watch::Sender<bool>,
+    ended: watch::Receiver<Option<String>>,
 }
 
 impl FlipperRpcClient {
-    pub fn new() -> Self {
-        let (requests, rx) = mpsc::channel(8);
-        let (events, _) = broadcast::channel(32);
-        tokio::spawn(actor(rx, events.clone()));
-        Self { requests, events }
+    pub fn new(link: Option<Box<dyn Transport>>) -> Self {
+        let (requests, rx) = mpsc::channel(1);
+        let (events, _) = broadcast::channel(1);
+        let (stop, cancelled) = watch::channel(false);
+        let (end, ended) = watch::channel(None);
+        if let Some(link) = link {
+            tokio::spawn(actor(link, rx, events.clone(), cancelled, end));
+        } else {
+            end.send_replace(Some("No transport".into()));
+        }
+        Self {
+            requests,
+            in_flight: Arc::new(Semaphore::new(1)),
+            events,
+            stop,
+            ended,
+        }
     }
-    pub async fn set_transport(&self, link: Option<Box<dyn Transport>>) -> Result<(), RpcError> {
-        let (tx, rx) = oneshot::channel();
-        self.requests
-            .send(Request::Link(link, tx))
+    pub fn disconnect(&self) {
+        self.stop.send_replace(true);
+    }
+    pub fn is_active(&self) -> bool {
+        !*self.stop.borrow() && self.ended.borrow().is_none() && !self.requests.is_closed()
+    }
+    pub async fn ended(&self) -> String {
+        let mut ended = self.ended.clone();
+        let reason = ended
+            .wait_for(Option::is_some)
             .await
-            .map_err(|_| RpcError::ActorClosed)?;
-        rx.await.map_err(|_| RpcError::ActorClosed)
-    }
-}
-impl Default for FlipperRpcClient {
-    fn default() -> Self {
-        Self::new()
+            .map(|value| value.as_ref().unwrap().clone());
+        reason.unwrap_or_else(|_| "RPC actor closed".into())
     }
 }
 #[async_trait]
 impl RpcClient for FlipperRpcClient {
-    async fn batch(&self, commands: Vec<Content>) -> Result<Vec<Content>, RpcError> {
-        let (tx, rx) = oneshot::channel();
+    async fn batch(&self, parts: Vec<Content>) -> Result<Vec<Content>, RpcError> {
+        if !self.is_active() {
+            return Err(RpcError::NoTransport);
+        }
+        let permit = self
+            .in_flight
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| RpcError::Busy)?;
+        let (reply, result) = oneshot::channel();
+        // Waiting for queue admission never extends the usable life of a command.
         self.requests
-            .send(Request::Call(commands, tx))
-            .await
-            .map_err(|_| RpcError::ActorClosed)?;
-        rx.await.map_err(|_| RpcError::ActorClosed)?
+            .try_send(Request {
+                parts,
+                start_by: Instant::now() + Duration::from_secs(2),
+                permit,
+                reply,
+            })
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => RpcError::Busy,
+                mpsc::error::TrySendError::Closed(_) => RpcError::NoTransport,
+            })?;
+        result.await.map_err(|_| RpcError::NoTransport)?
     }
     fn subscribe_events(&self) -> broadcast::Receiver<RpcStreamEvent> {
         self.events.subscribe()
@@ -182,79 +218,78 @@ async fn transaction(
     }
 }
 
-enum Next {
-    Request(Option<Request>),
-    Incoming(Result<Main, RpcError>),
-}
-
-async fn actor(mut rx: mpsc::Receiver<Request>, events: broadcast::Sender<RpcStreamEvent>) {
-    let mut link: Option<Box<dyn Transport>> = None;
+async fn actor(
+    mut link: Box<dyn Transport>,
+    mut rx: mpsc::Receiver<Request>,
+    events: broadcast::Sender<RpcStreamEvent>,
+    mut stop: watch::Receiver<bool>,
+    ended: watch::Sender<Option<String>>,
+) {
     let mut buf = BytesMut::with_capacity(4096);
     let mut id = 0u32;
-    loop {
-        let next = if let Some(active) = &mut link {
-            tokio::select! {
-                req = rx.recv() => Next::Request(req),
-                frame = read(active.as_mut(), &mut buf) => Next::Incoming(frame),
-            }
-        } else {
-            Next::Request(rx.recv().await)
-        };
-        let error = match next {
-            Next::Request(None) => break,
-            Next::Request(Some(Request::Link(new, ack))) => {
-                if let Some(mut old) = link.take() {
-                    let _ = old.close().await;
+    let reason = loop {
+        let request = tokio::select! {
+            biased;
+            _ = stop.wait_for(|v| *v) => break "Session detached".to_owned(),
+            req = rx.recv() => match req {
+                Some(req) => req,
+                None => break "Session owner dropped".to_owned(),
+            },
+            frame = read(link.as_mut(), &mut buf) => {
+                match frame {
+                    Ok(msg) => report_unsolicited(msg, &events),
+                    Err(err) => break err.to_string(),
                 }
-                buf.clear();
-                link = new;
-                let _ = ack.send(());
-                None
+                continue;
             }
-            Next::Request(Some(Request::Call(parts, reply))) => {
-                if reply.is_closed() {
-                    continue;
-                }
-                let result = if let Some(active) = &mut link {
-                    id = id.checked_add(1).unwrap_or(1);
-                    // A long timeout is reserved for multipart transfers, not simple input/pings.
-                    let timeout = if parts.len() > 1
-                        || matches!(parts.first(), Some(Content::StorageReadRequest(_)))
-                    {
-                        180
-                    } else {
-                        6
-                    };
-                    tokio::time::timeout(
-                        Duration::from_secs(timeout),
-                        transaction(active.as_mut(), &mut buf, &events, id, parts),
-                    )
-                    .await
-                    .unwrap_or(Err(RpcError::Timeout))
-                } else {
-                    Err(RpcError::NoTransport)
-                };
-                let err = match &result {
-                    Err(RpcError::NoTransport | RpcError::Status(_)) | Ok(_) => None,
-                    Err(err) => Some(err.to_string()),
-                };
-                let _ = reply.send(result);
-                err
-            }
-            Next::Incoming(Ok(msg)) => {
-                report_unsolicited(msg, &events);
-                None
-            }
-            Next::Incoming(Err(err)) => Some(err.to_string()),
         };
-        if let Some(error) = error {
-            if let Some(mut old) = link.take() {
-                let _ = old.close().await;
-            }
-            buf.clear();
-            let _ = events.send(RpcStreamEvent::TransportDropped(error));
+        let Request {
+            parts,
+            start_by,
+            reply,
+            permit,
+        } = request;
+        if reply.is_closed() {
+            continue;
         }
-    }
+        if Instant::now() >= start_by {
+            let _ = reply.send(Err(RpcError::Busy));
+            continue;
+        }
+        id = id.checked_add(1).unwrap_or(1);
+        let seconds =
+            if parts.len() > 1 || matches!(parts.first(), Some(Content::StorageReadRequest(_))) {
+                180
+            } else {
+                6
+            };
+        let result = tokio::select! {
+            biased;
+            _ = stop.wait_for(|v| *v) => {
+                let _ = reply.send(Err(RpcError::Transport(TransportError::Disconnected("Session detached during request; result unknown".into()))));
+                break "Session detached".to_owned();
+            }
+            result = timeout_at(start_by - Duration::from_secs(2) + Duration::from_secs(seconds),
+                transaction(link.as_mut(), &mut buf, &events, id, parts)) => result.unwrap_or(Err(RpcError::Timeout)),
+        };
+        let failure = match &result {
+            Ok(_) | Err(RpcError::Status(_)) => None,
+            Err(err) => Some(err.to_string()),
+        };
+        if failure.is_some() {
+            rx.close();
+        }
+        drop(permit);
+        let _ = reply.send(result);
+        if let Some(error) = failure {
+            break error;
+        }
+    };
+    // Drop queued work immediately; close is bounded and the port is dropped before publishing end.
+    drop(rx);
+    let _ = tokio::time::timeout(Duration::from_millis(300), link.close()).await;
+    drop(link);
+    ended.send_replace(Some(reason));
 }
 
 #[cfg(test)]
@@ -288,16 +323,8 @@ mod tests {
     }
     #[tokio::test]
     async fn diagnostic_ping_works_on_an_in_memory_link_and_after_detach() {
-        let client = FlipperRpcClient::new();
-        assert!(matches!(
-            SystemRpc::new(&client).ping(b"test").await,
-            Err(RpcError::NoTransport)
-        ));
         let (a, b) = tokio::io::duplex(4096);
-        client
-            .set_transport(Some(Box::new(MemoryLink(a))))
-            .await
-            .unwrap();
+        let client = FlipperRpcClient::new(Some(Box::new(MemoryLink(a))));
         let server = tokio::spawn(async move {
             let mut link = MemoryLink(b);
             let mut buffer = BytesMut::new();
@@ -325,11 +352,85 @@ mod tests {
             SystemRpc::new(&client).ping(b"test").await.unwrap(),
             b"test"
         );
-        client.set_transport(None).await.unwrap();
+        client.disconnect();
+        assert_eq!(client.ended().await, "Session detached");
         server.await.unwrap();
         assert!(matches!(
             SystemRpc::new(&client).ping(b"test").await,
             Err(RpcError::NoTransport)
         ));
+    }
+
+    #[tokio::test]
+    async fn detaching_cancels_an_inflight_write_without_replaying_it() {
+        let (a, b) = tokio::io::duplex(4096);
+        let client = Arc::new(FlipperRpcClient::new(Some(Box::new(MemoryLink(a)))));
+        let writer = client.clone();
+        let write = tokio::spawn(async move {
+            writer
+                .call(Content::StorageMkdirRequest(
+                    crate::wire::pb_storage::MkdirRequest {
+                        path: "/ext/fake-test".into(),
+                    },
+                ))
+                .await
+        });
+        let mut old = MemoryLink(b);
+        let mut buf = BytesMut::new();
+        let msg = tokio::time::timeout(Duration::from_secs(1), read(&mut old, &mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(msg.content, Some(Content::StorageMkdirRequest(_))));
+        assert!(matches!(
+            SystemRpc::new(client.as_ref()).ping(b"overlap").await,
+            Err(RpcError::Busy)
+        ));
+        client.disconnect();
+        let error = tokio::time::timeout(Duration::from_secs(1), write)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("result unknown"));
+        assert_eq!(client.ended().await, "Session detached");
+        let mut byte = [0u8];
+        assert_eq!(old.recv_bytes(&mut byte).await.unwrap(), 0);
+        let (c, mut replacement) = tokio::io::duplex(4096);
+        let _new_client = FlipperRpcClient::new(Some(Box::new(MemoryLink(c))));
+        assert!(matches!(
+            SystemRpc::new(client.as_ref()).ping(b"no replay").await,
+            Err(RpcError::NoTransport)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), replacement.read(&mut byte))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn ping_rejects_a_response_with_the_wrong_payload() {
+        let (a, b) = tokio::io::duplex(4096);
+        let client = FlipperRpcClient::new(Some(Box::new(MemoryLink(a))));
+        let peer = tokio::spawn(async move {
+            let mut peer = MemoryLink(b);
+            let request = read(&mut peer, &mut BytesMut::new()).await.unwrap();
+            let frame = Main {
+                command_id: request.command_id,
+                content: Some(Content::SystemPingResponse(pb_system::PingResponse {
+                    data: b"wrong".to_vec(),
+                })),
+                ..Default::default()
+            };
+            peer.send_bytes(&frame.encode_length_delimited_to_vec())
+                .await
+                .unwrap();
+        });
+        assert!(matches!(
+            SystemRpc::new(&client).ping(b"expected").await,
+            Err(RpcError::Protocol(_))
+        ));
+        peer.await.unwrap();
     }
 }

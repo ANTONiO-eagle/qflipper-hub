@@ -1,5 +1,6 @@
 mod drm_backend;
 mod icons;
+mod panel;
 use evdev::{Device, EventSummary, KeyCode};
 use font8x8::{UnicodeFonts, BASIC_FONTS};
 use hub_core::{
@@ -138,11 +139,13 @@ enum Item {
     Note,
 }
 type Row = (String, Item);
+#[derive(Clone)]
 struct Page {
     title: String,
     rows: Vec<Row>,
     selected: usize,
 }
+#[derive(Clone)]
 struct Ui {
     stack: Vec<Page>,
     mirror: bool,
@@ -151,6 +154,8 @@ struct Ui {
     note: String,
     confirm: Option<(String, String)>,
     confirm_scroll: usize,
+    request_generation: u64,
+    mirror_allowed: bool,
 }
 impl Ui {
     fn new() -> Self {
@@ -188,6 +193,8 @@ impl Ui {
             note: String::new(),
             confirm: None,
             confirm_scroll: 0,
+            request_generation: 0,
+            mirror_allowed: true,
         }
     }
     fn page(&mut self, title: String, rows: Vec<Row>) {
@@ -257,7 +264,10 @@ impl Ui {
         action: HubAction,
         label: &str,
     ) -> Option<serde_json::Value> {
-        match bus.dispatch(ActionSource::FlipCtlUi, action).await {
+        match bus
+            .dispatch_at(ActionSource::FlipCtlUi, action, self.request_generation)
+            .await
+        {
             Ok(value) => {
                 self.note.clear();
                 Some(value)
@@ -405,7 +415,9 @@ impl Ui {
                                     Item::Note,
                                 ));
                             }
-                            if link == "offline" {
+                            if let Some(detail) = v["detail"].as_str().filter(|s| !s.is_empty()) {
+                                rows.extend(wrap(detail).map(|line| (line, Item::Note)));
+                            } else if link == "offline" {
                                 rows.push(("Connect your Flipper Zero".into(), Item::Note));
                             }
                             if link == "dfu-isolated" {
@@ -439,6 +451,10 @@ impl Ui {
                     }
                     Item::Files(path) => self.file_page(bus, path).await,
                     Item::Mirror => {
+                        if !self.mirror_allowed {
+                            self.result("Mirror disabled", "This display requires an experimental DRM modeset per frame. Use --experimental-drm-mirror only for hardware tests.");
+                            return;
+                        }
                         if self
                             .dispatch(bus, HubAction::StartMirror, "Start mirroring")
                             .await
@@ -612,58 +628,22 @@ pub fn check_panel(card: &Path, event: &Path, back: u16, esc: u16) -> io::Result
     println!("DRM card: {}\nPhysical input: {}\nBack: {back}; Esc: {esc}\nInput capabilities: OK; display ownership and actual rendering not tested",card.display(),event.display());
     Ok(())
 }
+pub struct PanelOptions<'a> {
+    pub card: &'a Path,
+    pub event: &'a Path,
+    pub data: &'a Path,
+    pub back_code: u16,
+    pub esc_code: u16,
+    pub experimental_drm_mirror: bool,
+    pub stop: watch::Receiver<bool>,
+}
+
 pub async fn run(
-    bus: &ActionDispatcher,
-    mut frames: watch::Receiver<Option<ScreenFrame128x64>>,
-    card: &Path,
-    event: &Path,
-    data: &Path,
-    back_code: u16,
-    esc_code: u16,
+    bus: std::sync::Arc<ActionDispatcher>,
+    frames: watch::Receiver<Option<ScreenFrame128x64>>,
+    opts: PanelOptions<'_>,
 ) -> io::Result<()> {
-    let back = KeyCode(back_code);
-    let escape = KeyCode(esc_code);
-    let mut input = open_buttons(event, back_code, esc_code)?;
-    let mut display = drm_backend::Display::open(card)?;
-    input.grab()?;
-    let mut events = input.into_event_stream()?;
-    let mut ui = Ui::new();
-    let mut screen = [0; WIDTH * HEIGHT];
-    let mut tick = tokio::time::interval(Duration::from_millis(20));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        ui.draw(&mut screen, frames.borrow().as_ref());
-        display.show(&screen)?;
-        tokio::select! {
-            _=frames.changed(), if ui.mirror=>{},
-            _=tick.tick(), if ui.mirror=>{
-                for (key,kind) in repeat(&mut ui.held,Instant::now()) {let _=bus.dispatch(ActionSource::FlipCtlUi,HubAction::Input {key,kind}).await;}
-            }
-            event=events.next_event()=>{
-                if let EventSummary::Key(_, code,value)=event?.destructure() {
-                    let Some(key)=key(code,back,escape) else {continue;};
-                    if !ui.mirror {
-                        if value==1 || (value==2&&matches!(key,Key::Zero(FlipperKey::Up | FlipperKey::Down))) {ui.menu_input(bus,key,data).await;}
-                    } else {match key {
-                        Key::Esc if value==1=>{
-                            let _=bus.dispatch(ActionSource::FlipCtlUi,HubAction::StopMirror).await;
-                            ui.held.clear(); ui.mirror=false;
-                        },
-                        Key::View if value==1=>ui.two = !ui.two,
-                        Key::Edit if value==1=>{let _=bus.dispatch(ActionSource::FlipCtlUi,HubAction::Screenshot).await;},
-                        Key::Run if value==1=>{let _=bus.dispatch(ActionSource::FlipCtlUi,HubAction::Record).await;},
-                        Key::Zero(k) if value==1=>{
-                            if let Some(kind)=press(&mut ui.held,k,Instant::now()) {let _=bus.dispatch(ActionSource::FlipCtlUi,HubAction::Input {key:k,kind}).await;}
-                        }
-                        Key::Zero(k) if value==0=>{
-                            for kind in release(&mut ui.held,k,Instant::now()) {let _=bus.dispatch(ActionSource::FlipCtlUi,HubAction::Input {key:k,kind}).await;}
-                        }
-                        _=>{},
-                    }}
-                }
-            }
-        }
-    }
+    panel::run(bus, frames, opts).await
 }
 
 #[cfg(test)]

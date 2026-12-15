@@ -870,6 +870,7 @@ dependencies = [
  "dbus",
  "futures",
  "hub-core",
+ "nl-udev",
  "thiserror 1.0.69",
  "tokio",
  "tokio-serial",
@@ -1197,6 +1198,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1280,6 +1290,20 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
+]
+
+[[package]]
+name = "nl-udev"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e665f2523af339133b7566c30b5f30efe672cdb73699186c09cbaa16351e9fac"
+dependencies = [
+ "futures-core",
+ "futures-util",
+ "nix 0.31.4",
+ "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]
