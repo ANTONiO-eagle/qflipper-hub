@@ -11,6 +11,10 @@ const MAX_CATALOG_PACKAGE: usize = 48 * 1024 * 1024;
 pub enum ProviderError {
     #[error(transparent)]
     Http(#[from] reqwest::Error),
+    #[error("Could not read the CA bundle specified by SSL_CERT_FILE: {0}")]
+    CaBundle(#[source] std::io::Error),
+    #[error("SSL_CERT_FILE does not contain any PEM certificates")]
+    EmptyCaBundle,
     #[error("Expected https://github.com/<owner>/<repository> or an owner/repository pair")]
     InvalidRepo,
     #[error("Expected a trusted SHA-256 digest: 64 hexadecimal digits")]
@@ -59,13 +63,21 @@ pub(crate) fn valid_digest(d: &str) -> bool {
 pub struct GitHubFirmwareProvider(Client);
 impl GitHubFirmwareProvider {
     pub fn new() -> Result<Self, ProviderError> {
-        Ok(Self(
-            Client::builder()
-                .user_agent(concat!("qFlipper-Hub/", env!("CARGO_PKG_VERSION")))
-                .https_only(true)
-                .timeout(Duration::from_secs(60))
-                .build()?,
-        ))
+        let mut builder = Client::builder()
+            .user_agent(concat!("qFlipper-Hub/", env!("CARGO_PKG_VERSION")))
+            .https_only(true)
+            .timeout(Duration::from_secs(60));
+        if let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|p| !p.is_empty()) {
+            let pem = std::fs::read(path).map_err(ProviderError::CaBundle)?;
+            let certificates = reqwest::Certificate::from_pem_bundle(&pem)?;
+            if certificates.is_empty() {
+                return Err(ProviderError::EmptyCaBundle);
+            }
+            for certificate in certificates {
+                builder = builder.add_root_certificate(certificate);
+            }
+        }
+        Ok(Self(builder.build()?))
     }
     pub fn parse_repo(input: &str) -> Result<(String, String), ProviderError> {
         let path = input
@@ -266,5 +278,9 @@ mod tests {
         )
         .is_ok());
         assert!(GitHubFirmwareProvider::verify(b"abc", "invalid").is_err());
+        assert!(matches!(
+            GitHubFirmwareProvider::verify(b"tampered", &"0".repeat(64)),
+            Err(ProviderError::Integrity)
+        ));
     }
 }
