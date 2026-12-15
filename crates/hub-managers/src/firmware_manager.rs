@@ -10,7 +10,12 @@ use hub_rpc::{
     RpcClient,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io::Read, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead, Read},
+    path::Path,
+};
 use tar::Archive;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
@@ -95,11 +100,92 @@ fn unpack_limited(
     }
     Ok(parts)
 }
-pub fn validate_f7(bytes: &[u8]) -> Result<String, HubError> {
-    // Download-only validation also handles the larger extra-apps resource pack.
-    let parts = unpack_limited(bytes, 48 * 1024 * 1024, 64 * 1024 * 1024)?;
-    let manifest =
-        std::str::from_utf8(&parts["update.fuf"]).map_err(|_| bad("Manifest is not text"))?;
+/// Validate the download in a single pass without keeping file contents in RAM.
+pub fn validate_f7(reader: impl BufRead) -> Result<String, HubError> {
+    const MAX_DATA: u64 = 64 * 1024 * 1024;
+    const MAX_ENTRY: u64 = 48 * 1024 * 1024;
+    const MAX_PADDING: usize = 128 * 1024;
+    const MAX_MANIFEST: u64 = 16 * 1024;
+    let mut budget = MAX_DATA;
+    let mut tar = Archive::new(flate2::bufread::GzDecoder::new(reader));
+    let mut sizes = BTreeMap::new();
+    let mut manifest = None;
+    for (index, entry) in tar.entries().map_err(io)?.raw(true).enumerate() {
+        if index >= 128 {
+            return Err(bad("Too many firmware archive entries"));
+        }
+        let mut entry = entry.map_err(io)?;
+        let kind = entry.header().entry_type();
+        let size = entry.size();
+        // Raw iteration rejects metadata extensions before tar can accumulate them.
+        if !(kind.is_file() || kind.is_dir() && size == 0) || size > MAX_ENTRY || size > budget {
+            return Err(bad("Disallowed or oversized firmware entry"));
+        }
+        budget -= size;
+        let path = entry.path().map_err(io)?;
+        let path = path
+            .to_str()
+            .ok_or_else(|| bad("Non-UTF-8 firmware path"))?;
+        let path = path
+            .strip_prefix("./")
+            .unwrap_or(path)
+            .trim_end_matches('/');
+        if path.is_empty() && kind.is_dir() {
+            continue;
+        }
+        sanitize_flipper_path(&format!("/ext/{path}"))?;
+        if kind.is_dir() {
+            continue;
+        }
+        let path = path.to_owned();
+        if path.rsplit('/').next() == Some("update.fuf") {
+            if manifest.is_some() || size > MAX_MANIFEST {
+                return Err(bad("Duplicate or oversized update.fuf"));
+            }
+            let mut text = String::new();
+            let len = entry.read_to_string(&mut text).map_err(io)?;
+            if len as u64 != size {
+                return Err(bad("Truncated update manifest"));
+            }
+            manifest = Some((path.clone(), text));
+        } else if std::io::copy(&mut entry, &mut std::io::sink()).map_err(io)? != size {
+            return Err(bad("Truncated firmware entry"));
+        }
+        if sizes.insert(path, size).is_some() {
+            return Err(bad("Duplicate archive path"));
+        }
+    }
+    // tar stops after the first terminator; consume the second and zero padding, then check gzip CRC.
+    let mut gz = tar.into_inner();
+    let mut padding = 0;
+    let mut buf = [0; 8192];
+    loop {
+        let n = gz.read(&mut buf).map_err(io)?;
+        if n == 0 {
+            break;
+        }
+        padding += n;
+        if padding > MAX_PADDING || buf[..n].iter().any(|&b| b != 0) {
+            return Err(bad("Invalid trailing tar data"));
+        }
+    }
+    if padding < 512
+        || !padding.is_multiple_of(512)
+        || !gz.into_inner().fill_buf().map_err(io)?.is_empty()
+    {
+        return Err(bad("Incomplete tar terminator or extra gzip data"));
+    }
+    let (path, manifest) = manifest.ok_or_else(|| bad("Missing update.fuf"))?;
+    let prefix = path.strip_suffix("update.fuf").expect("manifest suffix");
+    if sizes.keys().any(|k| !k.starts_with(prefix)) {
+        return Err(bad("Files outside the update manifest directory"));
+    }
+    if !manifest
+        .lines()
+        .any(|l| l.trim() == "Filetype: Flipper firmware upgrade configuration")
+    {
+        return Err(bad("Invalid Flipper update manifest"));
+    }
     let field = |key| {
         let mut values = manifest
             .lines()
@@ -118,8 +204,8 @@ pub fn validate_f7(bytes: &[u8]) -> Result<String, HubError> {
     }
     for key in ["Loader", "Firmware"] {
         if field(key)
-            .and_then(|name| parts.get(name))
-            .is_none_or(|file| file.is_empty())
+            .and_then(|name| sizes.get(&format!("{prefix}{name}")))
+            .is_none_or(|&size| size == 0)
         {
             return Err(bad(
                 "Manifest references a missing or empty loader/firmware file",
@@ -280,12 +366,32 @@ mod tests {
                 ("firmware.dfu", b"f"),
             ])
         };
-        assert_eq!(validate_f7(&package(7)).unwrap(), "1.5.1");
-        assert!(validate_f7(&package(18))
+        assert_eq!(validate_f7(package(7).as_slice()).unwrap(), "1.5.1");
+        assert!(validate_f7(package(18).as_slice())
             .unwrap_err()
             .to_string()
             .contains("does not target"));
-        assert!(validate_f7(&archive(&[("update.fuf", manifest(7).as_bytes())])).is_err());
+        assert!(
+            validate_f7(archive(&[("update.fuf", manifest(7).as_bytes())]).as_slice()).is_err()
+        );
+    }
+
+    #[test]
+    fn download_checks_gzip_footer_and_trailing_data() {
+        let manifest = b"Filetype: Flipper firmware upgrade configuration\nInfo: local fixture\nTarget: 7\nLoader: updater.bin\nFirmware: firmware.dfu\n";
+        let good = archive(&[
+            ("update.fuf", manifest),
+            ("updater.bin", b"u"),
+            ("firmware.dfu", b"f"),
+        ]);
+        assert_eq!(validate_f7(good.as_slice()).unwrap(), "local fixture");
+        assert!(validate_f7(&good[..good.len() - 4]).is_err());
+        let mut corrupt = good.clone();
+        corrupt[good.len() - 8] ^= 1;
+        assert!(validate_f7(corrupt.as_slice()).is_err());
+        corrupt = good;
+        corrupt.push(1);
+        assert!(validate_f7(corrupt.as_slice()).is_err());
     }
 
     #[test]
@@ -298,7 +404,11 @@ mod tests {
         ] {
             let path = std::env::var(variable).unwrap();
             assert_eq!(
-                validate_f7(&std::fs::read(path).unwrap()).unwrap(),
+                validate_f7(std::io::BufReader::with_capacity(
+                    128 * 1024,
+                    fs::File::open(path).unwrap()
+                ))
+                .unwrap(),
                 expected
             );
         }

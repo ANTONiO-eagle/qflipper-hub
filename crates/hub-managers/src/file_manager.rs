@@ -64,35 +64,55 @@ pub async fn search(
     Ok((results, truncated))
 }
 
+pub(crate) struct TempFile(std::path::PathBuf);
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+impl TempFile {
+    pub(crate) async fn reserve(parent: &Path) -> Result<(Self, tokio::fs::File), HubError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = parent.join(format!(".hub-{}.part", uuid::Uuid::new_v4().simple()));
+        tokio::task::spawn_blocking(move || {
+            let file = std::fs::OpenOptions::new()
+                .mode(0o600)
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .map_err(io)?;
+            Ok((Self(path), tokio::fs::File::from_std(file)))
+        })
+        .await
+        .map_err(|e| HubError::Io(e.to_string()))?
+    }
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+    pub(crate) async fn commit(self, path: &Path, replace: bool) -> Result<(), HubError> {
+        // Hold ownership until file-system completion, even if the caller drops the future.
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if replace {
+                std::fs::rename(self.path(), path).map_err(io)
+            } else {
+                std::fs::hard_link(self.path(), path).map_err(io)
+            }
+        })
+        .await
+        .map_err(|e| HubError::Io(e.to_string()))?
+    }
+}
 pub(crate) async fn write_local(path: &Path, bytes: &[u8], replace: bool) -> Result<(), HubError> {
     use tokio::io::AsyncWriteExt;
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
     let parent = path
         .parent()
         .ok_or_else(|| HubError::InvalidInput("Missing local directory".into()))?;
-    let temp = parent.join(format!(".hub-{}.part", uuid::Uuid::new_v4().simple()));
-    let mut file = tokio::fs::OpenOptions::new()
-        .mode(0o600)
-        .create_new(true)
-        .write(true)
-        .open(&temp)
-        .await
-        .map_err(io)?;
-    let _cleanup = Cleanup(temp.clone());
+    let (temp, mut file) = TempFile::reserve(parent).await?;
     file.write_all(bytes).await.map_err(io)?;
     file.sync_all().await.map_err(io)?;
     drop(file);
-    if replace {
-        tokio::fs::rename(&temp, path).await.map_err(io)?;
-    } else {
-        tokio::fs::hard_link(&temp, path).await.map_err(io)?;
-    }
-    Ok(())
+    temp.commit(path, replace).await
 }
 
 pub(crate) async fn local_dir(root: &Path, name: &str) -> Result<std::path::PathBuf, HubError> {
@@ -133,12 +153,13 @@ pub(crate) async fn ensure_remote_available(
     let (parent, name) = checked
         .rsplit_once('/')
         .ok_or_else(|| HubError::InvalidInput("Missing destination folder".into()))?;
+    let name = name.to_lowercase();
     if storage
         .list(parent)
         .await
         .map_err(HubError::rpc)?
         .iter()
-        .any(|e| e.name.to_lowercase() == name.to_lowercase())
+        .any(|e| e.name.to_lowercase() == name)
     {
         return Err(HubError::InvalidInput(
             "Destination already exists; no files replaced".into(),
@@ -317,6 +338,21 @@ mod local_tests {
         let (temp, data) = files.first_key_value().unwrap();
         assert!(temp.ends_with(".part"));
         assert_eq!(data, b"content");
+    }
+
+    #[tokio::test]
+    async fn dropping_an_uncommitted_download_removes_the_partial_file() {
+        use tokio::io::AsyncWriteExt;
+        let root = std::env::temp_dir().join(format!("hub-staging-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&root).await.unwrap();
+        let (temp, mut file) = TempFile::reserve(&root).await.unwrap();
+        file.write_all(b"incomplete").await.unwrap();
+        file.flush().await.unwrap();
+        assert_eq!(std::fs::read(temp.path()).unwrap(), b"incomplete");
+        drop(temp);
+        drop(file);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir(&root).unwrap();
     }
 
     #[tokio::test]

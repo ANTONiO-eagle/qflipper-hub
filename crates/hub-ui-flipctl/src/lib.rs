@@ -12,6 +12,7 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tokio::{
     sync::watch,
@@ -136,7 +137,7 @@ enum Item {
     Files(String),
     Action(HubAction),
     DeviceStatus,
-    Choices(String, Vec<Row>),
+    Choices(String, Arc<[Row]>),
     Firmware,
     Catalog(FirmwareSource),
     Connections,
@@ -147,10 +148,15 @@ enum Item {
     Note,
 }
 type Row = (String, Item);
+impl Item {
+    fn choices(title: String, rows: Vec<Row>) -> Self {
+        Self::Choices(title, rows.into())
+    }
+}
 #[derive(Clone)]
 struct Page {
     title: String,
-    rows: Vec<Row>,
+    rows: Arc<[Row]>,
     selected: usize,
     revision: Option<u64>,
 }
@@ -189,7 +195,7 @@ impl Ui {
             Item::Action(HubAction::Backup {
                 mode: BackupMode::Full,
             }),
-            Item::Choices(
+            Item::choices(
                 "Diagnostics".to_owned(),
                 vec![
                     ("Ping (latency)".into(), Item::Action(HubAction::Ping)),
@@ -222,17 +228,17 @@ impl Ui {
             recent_folders: HashMap::new(),
         }
     }
-    fn page(&mut self, title: String, rows: Vec<Row>) {
+    fn page(&mut self, title: String, rows: impl Into<Arc<[Row]>>) {
         if self.stack.len() < 32 {
             self.stack.push(Page {
                 title,
-                rows,
+                rows: rows.into(),
                 selected: 0,
                 revision: None,
             });
         }
     }
-    fn device_page(&mut self, title: String, rows: Vec<Row>) {
+    fn device_page(&mut self, title: String, rows: impl Into<Arc<[Row]>>) {
         let len = self.stack.len();
         self.page(title, rows);
         if self.stack.len() > len {
@@ -366,7 +372,7 @@ impl Ui {
                 .flat_map(wrap)
                 .take(300)
                 .map(|line| (line, Item::Note))
-                .collect(),
+                .collect::<Arc<[_]>>(),
         );
     }
     async fn file_page(&mut self, bus: &ActionDispatcher, path: String) {
@@ -402,7 +408,7 @@ impl Ui {
                     };
                     Some((
                         name.into(),
-                        Item::Choices(
+                        Item::choices(
                             name.into(),
                             vec![
                                 (format!("{size} bytes"), Item::Note),
@@ -426,7 +432,7 @@ impl Ui {
                 }
             })
             .collect();
-        rows.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        rows.sort_by_cached_key(|row| row.0.to_lowercase());
         rows.insert(
             0,
             ("New folder".into(), Item::NameEntry(path.clone(), None)),
@@ -605,7 +611,7 @@ impl Ui {
                             if link != "offline" && link != "dfu-isolated" {
                                 rows.push((
                                     "Details".into(),
-                                    Item::Choices(
+                                    Item::choices(
                                         "Details".into(),
                                         serde_json::to_string_pretty(&v)
                                             .unwrap_or_default()
@@ -730,11 +736,11 @@ impl Ui {
             vec![
                 (
                     "Official - Flipper Devices".into(),
-                    Item::Choices("Official firmware (F7)".into(), official),
+                    Item::choices("Official firmware (F7)".into(), official),
                 ),
                 (
                     "Unleashed - DarkFlippers".into(),
-                    Item::Choices("Unleashed firmware (F7)".into(), unleashed),
+                    Item::choices("Unleashed firmware (F7)".into(), unleashed),
                 ),
                 (
                     "Local firmware history".into(),
@@ -798,7 +804,7 @@ impl Ui {
                     .collect();
                 details.push((
                     "Read changelog".into(),
-                    Item::Choices("Changelog".into(), lines),
+                    Item::choices("Changelog".into(), lines),
                 ));
             }
             for asset in release["artifacts"].as_array().into_iter().flatten() {
@@ -828,11 +834,11 @@ impl Ui {
                         variant,
                     }),
                 ));
-                details.push((name.into(), Item::Choices(name.into(), actions)));
+                details.push((name.into(), Item::choices(name.into(), actions)));
             }
             rows.push((
                 tag.to_owned(),
-                Item::Choices("Select F7 package".into(), details),
+                Item::choices("Select F7 package".into(), details),
             ));
         }
         rows.push(("Refresh catalog".into(), Item::Catalog(source)));
@@ -943,7 +949,7 @@ impl Ui {
                     .flat_map(wrap)
                     .map(|s| (s, Item::Note))
                     .collect();
-                Some((name, Item::Choices("Archive source".into(), lines)))
+                Some((name, Item::choices("Archive source".into(), lines)))
             })
             .collect();
         if rows.is_empty() {
@@ -1159,6 +1165,22 @@ mod tests {
         ui.draw(&mut pixels, None);
         assert!(pixels.iter().any(|&x| x > 0));
     }
+    #[test]
+    fn cloning_menu_shares_rows_without_sharing_selection() {
+        let ui = Ui::new();
+        let mut next = ui.clone();
+        assert!(Arc::ptr_eq(&ui.stack[0].rows, &next.stack[0].rows));
+        next.stack[0].selected = 7;
+        assert_eq!(ui.stack[0].selected, 0);
+        let Item::Choices(_, rows) = &next.stack[0].rows[7].1 else {
+            panic!("expected diagnostics menu")
+        };
+        let Item::Choices(_, shared) = next.stack[0].rows[7].1.clone() else {
+            unreachable!()
+        };
+        assert!(Arc::ptr_eq(rows, &shared));
+    }
+
     #[test]
     fn firmware_menu_separates_publishers_and_has_no_flash_action() {
         let mut ui = Ui::new();

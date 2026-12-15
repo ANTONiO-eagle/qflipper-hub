@@ -31,7 +31,7 @@ use std::{
 };
 use tokio::{
     io::AsyncWriteExt,
-    sync::{watch, Mutex},
+    sync::{watch, Mutex, OnceCell},
     time::{sleep_until, Instant},
 };
 
@@ -85,6 +85,7 @@ pub struct Runtime {
     connection: watch::Sender<Connection>,
     operation: Mutex<()>,
     catalog_job: Mutex<()>,
+    catalog_client: OnceCell<GitHubFirmwareProvider>,
     mirror: Mutex<MirrorSession>,
     offline: FlipperRpcClient,
     frames: watch::Receiver<Option<ScreenFrame128x64>>,
@@ -129,6 +130,7 @@ impl Runtime {
             .0,
             operation: Mutex::new(()),
             catalog_job: Mutex::new(()),
+            catalog_client: OnceCell::new(),
             offline: FlipperRpcClient::new(None),
             mirror: Mutex::new(MirrorSession {
                 mirror,
@@ -142,6 +144,16 @@ impl Runtime {
             link_enabled,
             preference: watch::channel(preference).0,
         })
+    }
+    async fn catalog_client(&self) -> Result<&GitHubFirmwareProvider, HubError> {
+        self.catalog_client
+            .get_or_try_init(|| async {
+                tokio::task::spawn_blocking(GitHubFirmwareProvider::new)
+                    .await
+                    .map_err(|e| HubError::Network(e.to_string()))?
+                    .map_err(net)
+            })
+            .await
     }
     pub fn frames(&self) -> watch::Receiver<Option<ScreenFrame128x64>> {
         self.frames.clone()
@@ -745,7 +757,7 @@ impl Runtime {
                         "Choose Flipper Devices or Unleashed".into(),
                     ));
                 }
-                let provider = GitHubFirmwareProvider::new().map_err(net)?;
+                let provider = self.catalog_client().await?;
                 let release = provider
                     .releases(&source)
                     .await
@@ -765,20 +777,33 @@ impl Runtime {
                     .ok_or_else(|| {
                         HubError::InvalidInput("Variant not available in this channel".into())
                     })?;
-                let bytes = provider.fetch_catalog_asset(&asset).await.map_err(net)?;
-                let (version, bytes) = tokio::task::spawn_blocking(move || {
-                    firmware_manager::validate_f7(&bytes).map(|version| (version, bytes))
-                })
-                .await
-                .map_err(|e| HubError::Io(e.to_string()))??;
                 let root = file_manager::local_dir(&self.data, "firmware-staged").await?;
                 let saved = root.join(format!(
                     "{}-{}",
                     uuid::Uuid::new_v4().simple(),
                     file_manager::component(&asset.name)?
                 ));
-                file_manager::write_local(&saved, &bytes, false).await?;
-                json!({"archive":saved,"version":version,"target":"F7","bytes":bytes.len(),"published_sha256_verified":asset.sha256.is_some(),"flashed":false})
+                let (temp, file) = file_manager::TempFile::reserve(&root).await?;
+                let mut writer = tokio::io::BufWriter::with_capacity(128 * 1024, file);
+                let bytes = provider
+                    .download_catalog_to(&asset, &mut writer)
+                    .await
+                    .map_err(net)?;
+                let path = temp.path().to_owned();
+                let version = tokio::task::spawn_blocking(move || {
+                    let file = std::fs::File::open(path).map_err(file_manager::io)?;
+                    firmware_manager::validate_f7(std::io::BufReader::with_capacity(
+                        128 * 1024,
+                        file,
+                    ))
+                })
+                .await
+                .map_err(|e| HubError::Io(e.to_string()))??;
+                let file = writer.into_inner();
+                file.sync_all().await.map_err(file_manager::io)?;
+                drop(file);
+                temp.commit(&saved, false).await?;
+                json!({"archive":saved,"version":version,"target":"F7","bytes":bytes,"published_sha256_verified":asset.sha256.is_some(),"flashed":false})
             }
             InstallFap {
                 local,
@@ -799,14 +824,16 @@ impl Runtime {
                 storage.delete(&path, false).await.map_err(HubError::rpc)?;
                 json!(path)
             }
-            ListReleases { source } => json!(GitHubFirmwareProvider::new()
-                .map_err(net)?
+            ListReleases { source } => json!(self
+                .catalog_client()
+                .await?
                 .releases(&source)
                 .await
                 .map_err(net)?),
             FetchFirmware { url, sha256 } => {
-                let data = GitHubFirmwareProvider::new()
-                    .map_err(net)?
+                let data = self
+                    .catalog_client()
+                    .await?
                     .download(&url, &sha256)
                     .await
                     .map_err(net)?;
@@ -971,7 +998,10 @@ impl Runtime {
     }
 }
 fn net(e: hub_github::firmware_provider::ProviderError) -> HubError {
-    HubError::Network(e.to_string())
+    match e {
+        hub_github::firmware_provider::ProviderError::Write(error) => file_manager::io(error),
+        _ => HubError::Network(e.to_string()),
+    }
 }
 fn unhex(s: &str) -> Result<Vec<u8>, HubError> {
     let bad = || HubError::InvalidInput("Expected bounded ASCII hex".into());

@@ -268,7 +268,7 @@ pub(super) async fn run(
                     dirty = false;
                 }
             }
-            _ = repeat_tick.tick(), if ui.mirror => {
+            _ = repeat_tick.tick(), if ui.mirror && !ui.held.is_empty() => {
                 if let Some(worker) = &mirror_job {
                     for (key, kind) in repeat(&mut ui.held, Instant::now()) {
                         if !worker.enqueue(HubAction::Input {key, kind}) {

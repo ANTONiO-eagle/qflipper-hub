@@ -4,6 +4,7 @@ use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 const MAX_DOWNLOAD: usize = 12 * 1024 * 1024;
 const MAX_CATALOG_PACKAGE: usize = 48 * 1024 * 1024;
@@ -15,6 +16,8 @@ pub enum ProviderError {
     CaBundle(#[source] std::io::Error),
     #[error("SSL_CERT_FILE does not contain any PEM certificates")]
     EmptyCaBundle,
+    #[error("Could not write the download: {0}")]
+    Write(#[source] std::io::Error),
     #[error("Expected https://github.com/<owner>/<repository> or an owner/repository pair")]
     InvalidRepo,
     #[error("Expected a trusted SHA-256 digest: 64 hexadecimal digits")]
@@ -227,15 +230,40 @@ impl GitHubFirmwareProvider {
         Self::verify(&data, digest)?;
         Ok(data)
     }
-    pub async fn fetch_catalog_asset(
+    pub async fn download_catalog_to(
         &self,
         asset: &FirmwareAsset,
-    ) -> Result<Vec<u8>, ProviderError> {
-        let data = self.read_bounded(&asset.url, MAX_CATALOG_PACKAGE).await?;
-        if let Some(sum) = &asset.sha256 {
-            Self::verify(&data, sum)?;
+        output: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<usize, ProviderError> {
+        let expected = asset.sha256.as_deref();
+        if expected.is_some_and(|digest| !valid_digest(digest)) {
+            return Err(ProviderError::InvalidDigest);
         }
-        Ok(data)
+        let mut response = self
+            .bounded_response(&asset.url, MAX_CATALOG_PACKAGE)
+            .await?;
+        let mut written = 0;
+        let mut hash = expected.map(|_| Sha256::new());
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > MAX_CATALOG_PACKAGE - written {
+                return Err(ProviderError::DownloadLimit);
+            }
+            output
+                .write_all(&chunk)
+                .await
+                .map_err(ProviderError::Write)?;
+            if let Some(hash) = &mut hash {
+                hash.update(&chunk);
+            }
+            written += chunk.len();
+        }
+        if let (Some(expected), Some(hash)) = (expected, hash) {
+            if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected) {
+                return Err(ProviderError::Integrity);
+            }
+        }
+        output.flush().await.map_err(ProviderError::Write)?;
+        Ok(written)
     }
     fn require_https(url: &str) -> Result<(), ProviderError> {
         if !url.starts_with("https://") {
@@ -243,12 +271,20 @@ impl GitHubFirmwareProvider {
         }
         Ok(())
     }
-    async fn read_bounded(&self, url: &str, limit: usize) -> Result<Vec<u8>, ProviderError> {
+    async fn bounded_response(
+        &self,
+        url: &str,
+        limit: usize,
+    ) -> Result<reqwest::Response, ProviderError> {
         Self::require_https(url)?;
-        let mut response = self.0.get(url).send().await?.error_for_status()?;
+        let response = self.0.get(url).send().await?.error_for_status()?;
         if response.content_length().is_some_and(|n| n > limit as u64) {
             return Err(ProviderError::DownloadLimit);
         }
+        Ok(response)
+    }
+    async fn read_bounded(&self, url: &str, limit: usize) -> Result<Vec<u8>, ProviderError> {
+        let mut response = self.bounded_response(url, limit).await?;
         let mut data = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             if data.len() + chunk.len() > limit {
